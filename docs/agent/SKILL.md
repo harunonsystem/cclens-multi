@@ -12,6 +12,8 @@ description: cclens-multi でローカルの Agent 利用量、反復失敗、�
 
 `null` は不明。トークンは取得済みカウンタの合計と `known_*_events` を併記する。cache は input の内数、reasoning は output の内数。`measurement` と各推定フラグを保ち、推定のユーザー意図・修正ループを事実として断定しない。料金は API 換算額で、実際の支払額は取得不可。
 
+Gemini CLI は `--agent gemini`、Antigravity は `--agent antigravity`。両者は使用量のみ対応し、失敗・設定一覧の空結果をゼロと扱わない。Antigravity の残枠は公式 `agy usage --json` で別途読む。
+
 skill の呼び出し・読み取り・ロード状態を分ける。トレースがない状態は使用ゼロや未使用と呼ばない。本家の詳しい Claude 設定分析は `cclens-multi claude inventory --json` などで読む。
 
 stdout は JSON、stderr は診断。終了コード 0 は完了（欠損は JSON に残る）、1 は入力・実行エラー、2 は CLI 引数エラー。stdin と認証は不要。詳細な引数は `agent-context` または `--help`。

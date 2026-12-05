@@ -18,6 +18,8 @@ enum Agent {
     Pi,
     Omp,
     Devin,
+    Gemini,
+    Antigravity,
 }
 impl Agent {
     fn label(self) -> &'static str {
@@ -28,6 +30,8 @@ impl Agent {
             Self::Pi => "pi",
             Self::Omp => "omp",
             Self::Devin => "devin",
+            Self::Gemini => "gemini",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -36,7 +40,7 @@ impl Agent {
 #[command(
     name = "cclens-multi",
     version,
-    about = "Local, read-only analysis of Claude Code, Codex, OpenCode, pi and OMP logs."
+    about = "Local, read-only usage analysis across coding agents, including Gemini and Antigravity."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -90,11 +94,17 @@ struct Cli {
     omp: Option<PathBuf>,
     #[arg(long, global = true)]
     devin: Option<PathBuf>,
+    /// Gemini CLI chat JSON/JSONL root, read-only.
+    #[arg(long, global = true)]
+    gemini: Option<PathBuf>,
+    /// Antigravity conversations directory or .gemini root, read-only.
+    #[arg(long, global = true)]
+    antigravity: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Refresh the five agent adapters and configuration catalog.
+    /// Refresh the local agent adapters and configuration catalog.
     Analyze,
     /// Token totals by agent, project, model and optional UTC time bucket.
     Usage {
@@ -157,9 +167,13 @@ struct Roots {
     omp: PathBuf,
     #[serde(default)]
     devin: PathBuf,
+    #[serde(default)]
+    gemini: PathBuf,
+    #[serde(default)]
+    antigravity: PathBuf,
 }
 impl Roots {
-    fn sources(&self) -> [(&str, &Path); 6] {
+    fn sources(&self) -> [(&str, &Path); 8] {
         [
             ("claude", &self.claude),
             ("codex", &self.codex),
@@ -167,6 +181,8 @@ impl Roots {
             ("pi", &self.pi),
             ("omp", &self.omp),
             ("devin", &self.devin),
+            ("gemini", &self.gemini),
+            ("antigravity", &self.antigravity),
         ]
     }
 }
@@ -181,7 +197,7 @@ pub fn run() -> Result<()> {
         return emit(
             &json!({"schema_version":1,"binary":"cclens-multi","first_command":"cclens-multi doctor --json",
             "commands":["analyze","usage","failures","stuck","prompts","inventory","sources","doctor","get","agent-context","claude <upstream command>"],
-            "agents":["claude","codex","opencode","pi","omp","devin"],"filters":["--agent","--project","--model","--since","--until","--limit"],
+            "agents":["claude","codex","opencode","pi","omp","devin","gemini","antigravity"],"filters":["--agent","--project","--model","--since","--until","--limit"],
             "stdout":"data only","stderr":"diagnostics","exit_codes":{"0":"success, including reported coverage gaps","1":"runtime or source error","2":"invalid CLI arguments"},
             "privacy":"inputs read-only; only derived local DB is written; no authentication or network needed",
             "unknown":"NULL values and per-counter known-event counts; never treat gaps as zero",
@@ -205,7 +221,7 @@ pub fn run() -> Result<()> {
         Cli::command()
             .error(
                 clap::error::ErrorKind::MissingRequiredArgument,
-                "get requires --agent claude|codex|opencode|pi|omp|devin",
+                "get requires --agent claude|codex|opencode|pi|omp|devin|gemini|antigravity",
             )
             .exit();
     }
@@ -500,6 +516,28 @@ fn resolve_roots(cli: &Cli, prior: Option<Roots>) -> Result<Roots> {
                 })
                 .unwrap_or_else(|| xdg_data.join("devin/cli/transcripts")),
         )?,
+        gemini: absolute(
+            cli.gemini
+                .clone()
+                .or_else(|| {
+                    prior
+                        .as_ref()
+                        .map(|r| r.gemini.clone())
+                        .filter(|p| !p.as_os_str().is_empty())
+                })
+                .unwrap_or_else(|| home.join(".gemini/tmp")),
+        )?,
+        antigravity: absolute(
+            cli.antigravity
+                .clone()
+                .or_else(|| {
+                    prior
+                        .as_ref()
+                        .map(|r| r.antigravity.clone())
+                        .filter(|p| !p.as_os_str().is_empty())
+                })
+                .unwrap_or_else(|| home.join(".gemini")),
+        )?,
         home,
     })
 }
@@ -519,6 +557,8 @@ fn validate_paths(database: &Path, roots: &Roots, cli: &Cli) -> Result<()> {
             "pi" => cli.pi.is_some(),
             "omp" => cli.omp.is_some(),
             "devin" => cli.devin.is_some(),
+            "gemini" => cli.gemini.is_some(),
+            "antigravity" => cli.antigravity.is_some(),
             _ => unreachable!(),
         };
         if explicit && !path.exists() {
@@ -537,7 +577,15 @@ fn source_paths(agent: &str, path: &Path) -> Result<Vec<PathBuf>> {
     }
     let extension = if agent == "devin" { "json" } else { "jsonl" };
     let mut found = Vec::new();
-    let mut dirs = vec![path.to_owned()];
+    let mut dirs = if agent == "antigravity" && path.file_name().is_some_and(|n| n == ".gemini") {
+        ["antigravity", "antigravity-cli", "antigravity-ide"]
+            .into_iter()
+            .map(|n| path.join(n).join("conversations"))
+            .filter(|p| p.is_dir())
+            .collect()
+    } else {
+        vec![path.to_owned()]
+    };
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir)
             .with_context(|| format!("read source directory {}", dir.display()))?
@@ -546,7 +594,18 @@ fn source_paths(agent: &str, path: &Path) -> Result<Vec<PathBuf>> {
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 dirs.push(entry.path());
-            } else if kind.is_file() && entry.path().extension().is_some_and(|e| e == extension) {
+            } else if kind.is_file()
+                && entry.path().extension().is_some_and(|e| {
+                    if agent == "antigravity" {
+                        e == "db"
+                    } else if agent == "gemini" {
+                        (e == "json" || e == "jsonl")
+                            && entry.file_name().to_string_lossy().starts_with("session-")
+                    } else {
+                        e == extension
+                    }
+                })
+            {
                 found.push(entry.path());
             }
         }
@@ -610,7 +669,16 @@ fn analyze(store: &Store, roots: &Roots, selected: Option<Agent>) -> Result<Valu
         for path in paths {
             let source = path.display().to_string();
             available += 1;
-            let (fingerprint, mut batch) = if agent == "opencode" {
+            let (fingerprint, mut batch) = if agent == "antigravity" {
+                let Some(result) = adapter::antigravity::read_if_changed(&path, |fp| {
+                    db::unchanged(conn, agent, &source, fp)
+                })?
+                else {
+                    skipped += 1;
+                    continue;
+                };
+                result
+            } else if agent == "opencode" {
                 let Some(result) = adapter::opencode::read_if_changed(&path, |fp| {
                     db::unchanged(conn, agent, &source, fp)
                 })?
@@ -642,6 +710,7 @@ fn analyze(store: &Store, roots: &Roots, selected: Option<Agent>) -> Result<Valu
                     "claude" => adapter::claude::parse(&text, &source),
                     "codex" => adapter::codex::parse(&text, &source),
                     "devin" => adapter::devin::parse(&text, &source),
+                    "gemini" => adapter::gemini::parse(&text, &source),
                     _ => adapter::pi::parse(&text, &source),
                 };
                 (fp, b)
@@ -664,7 +733,7 @@ fn analyze(store: &Store, roots: &Roots, selected: Option<Agent>) -> Result<Valu
     }
     if available == 0 {
         bail!(
-            "no readable sources; set --claude/--codex/--opencode/--pi/--omp/--devin or --home; missing sources are unknown"
+            "no readable sources; set --claude/--codex/--opencode/--pi/--omp/--devin/--gemini/--antigravity or --home; missing sources are unknown"
         );
     }
     let gaps: u64 = conn.query_row("SELECT COUNT(*) FROM multi_sources WHERE (?1 IS NULL OR agent=?1) AND (status!='available' OR unknown_records>0 OR json_array_length(warnings)>0)",
