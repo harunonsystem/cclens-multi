@@ -98,11 +98,17 @@ pub struct Surface {
     /// (`docs/specs/surfaces.md`).
     pub startup_tokens: Option<u64>,
     pub load_mode: LoadMode,
+    /// Kind-specific settings that change what *using* the surface costs, not
+    /// what it weighs — an agent's model tier, say. Sorted by key; empty when
+    /// the kind has none or the definition declares none.
+    pub attrs: Vec<(String, String)>,
 }
 
-/// Whether a surface kind can ever acquire usage events. Absence of events is
-/// only evidence of disuse for usage-measurable kinds; for catalog-only kinds
-/// (rules, hooks, CLAUDE.md) it means nothing (`docs/specs/surfaces.md`).
+/// Whether a surface kind's events alone count its uses. Absence of events is
+/// only evidence of disuse for these kinds; for catalog-only kinds (rules,
+/// CLAUDE.md) it means nothing. A hook is neither: its traces are no fire count,
+/// so whether a hook row is measurable depends on its trigger being countable
+/// (`core::hook::trigger_count`, `docs/specs/surfaces.md`).
 pub fn is_usage_measurable(kind: &str) -> bool {
     matches!(
         kind,
@@ -119,6 +125,12 @@ pub enum Wedge {
     AlwaysOnHeavy,
     /// Costly but rarely used — trim or make on-demand.
     CostlyRare,
+    /// A path-conditional rule that never loaded across enough observed
+    /// sessions — its glob matches nothing the work touches.
+    NeverFires,
+    /// A path-conditional rule loaded in nearly every observed session — its
+    /// condition buys nothing.
+    AlwaysLoaded,
 }
 
 impl Wedge {
@@ -127,6 +139,8 @@ impl Wedge {
             Wedge::Unused => "UNUSED",
             Wedge::AlwaysOnHeavy => "ALWAYS-ON HEAVY",
             Wedge::CostlyRare => "COSTLY+RARE",
+            Wedge::NeverFires => "NEVER FIRES",
+            Wedge::AlwaysLoaded => "ALWAYS LOADED",
         }
     }
 
@@ -135,6 +149,8 @@ impl Wedge {
             Wedge::Unused => "delete / disable",
             Wedge::AlwaysOnHeavy => "slim, or make path-conditional / on-demand",
             Wedge::CostlyRare => "trim, or make on-demand",
+            Wedge::NeverFires => "narrow the paths: globs, or delete",
+            Wedge::AlwaysLoaded => "drop paths: to load once at start, or narrow the globs",
         }
     }
 
@@ -144,6 +160,8 @@ impl Wedge {
             Wedge::AlwaysOnHeavy => 0,
             Wedge::Unused => 1,
             Wedge::CostlyRare => 2,
+            Wedge::NeverFires => 3,
+            Wedge::AlwaysLoaded => 4,
         }
     }
 }
@@ -157,7 +175,8 @@ impl Wedge {
 pub enum StartupSavings {
     /// Real, measured: removing it saves this many tokens every session.
     Tokens(u64),
-    /// Real but unmeasured: an MCP tool schema loaded every session, weight unknown.
+    /// Real but unmeasured: an MCP tool schema loaded every session that no
+    /// recorded request shape has weighed.
     UnknownSchema,
     /// ~No startup cost (on-demand / path-conditional body) — removal is
     /// decluttering only.
@@ -182,7 +201,9 @@ pub fn on_demand_tokens(load_mode: LoadMode, static_tokens: Option<u64>) -> Opti
 pub fn startup_savings(load_mode: LoadMode, startup_tokens: Option<u64>) -> StartupSavings {
     match load_mode {
         LoadMode::StartupFull => StartupSavings::Tokens(startup_tokens.unwrap_or(0)),
-        LoadMode::ToolSchema => StartupSavings::UnknownSchema,
+        LoadMode::ToolSchema => {
+            startup_tokens.map_or(StartupSavings::UnknownSchema, StartupSavings::Tokens)
+        }
         LoadMode::StartupDescription | LoadMode::PathConditional | LoadMode::OnDemand => {
             StartupSavings::Declutter
         }
@@ -305,6 +326,14 @@ mod tests {
         assert_eq!(
             startup_savings(LoadMode::StartupDescription, Some(7)),
             StartupSavings::Declutter
+        );
+    }
+
+    #[test]
+    fn a_measured_mcp_schema_is_a_real_saving() {
+        assert_eq!(
+            startup_savings(LoadMode::ToolSchema, Some(1200)),
+            StartupSavings::Tokens(1200)
         );
     }
 }

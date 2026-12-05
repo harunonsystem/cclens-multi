@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::core::hook::HookDef;
 use crate::core::surface::{LoadMode, Scope, Surface};
 
 /// The Claude Code config root: `$CLAUDE_CONFIG_DIR` when it names a non-empty
@@ -39,6 +40,7 @@ pub fn skill_surface(id: &str, config_path: &str, content: &str, scope: &Scope) 
         static_tokens: Some(approx_tokens(content)),
         startup_tokens: Some(description_tokens(content)),
         load_mode: LoadMode::StartupDescription,
+        attrs: Vec::new(),
     }
 }
 
@@ -91,6 +93,7 @@ pub fn rule_surface(id: &str, config_path: &str, content: &str, scope: &Scope) -
         static_tokens: Some(tokens),
         startup_tokens: Some(startup_tokens),
         load_mode,
+        attrs: Vec::new(),
     }
 }
 
@@ -104,7 +107,60 @@ pub fn agent_surface(id: &str, config_path: &str, content: &str, scope: &Scope) 
         static_tokens: Some(approx_tokens(content)),
         startup_tokens: Some(description_tokens(content)),
         load_mode: LoadMode::StartupDescription,
+        attrs: agent_run_attrs(content),
     }
+}
+
+/// Frontmatter keys that change what a run of an agent costs, by the path they
+/// are reported under (`docs/specs/config-format.md`).
+const AGENT_RUN_KEYS: [&str; 4] = [
+    "model",
+    "omitClaudeMd",
+    "autoCompactWindow",
+    "experimental.cacheTtl",
+];
+
+/// The [`AGENT_RUN_KEYS`] an agent's frontmatter declares, as plain scalars
+/// kept verbatim and sorted by key. A nested key is read one level deep under
+/// its top-level parent; an indented key under any other parent belongs to that
+/// mapping, not to the agent.
+fn agent_run_attrs(content: &str) -> Vec<(String, String)> {
+    let Some(block) = frontmatter(content) else {
+        return Vec::new();
+    };
+    let mut parent: Option<&str> = None;
+    let mut attrs = Vec::new();
+    for line in block.lines() {
+        let indented = line.starts_with([' ', '\t']);
+        let Some((key, value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let path = match (indented, parent) {
+            (false, _) => {
+                parent = Some(key);
+                key.to_string()
+            }
+            (true, Some(parent)) => format!("{parent}.{key}"),
+            (true, None) => continue,
+        };
+        let value = plain_scalar(value.trim());
+        if AGENT_RUN_KEYS.contains(&path.as_str()) && !value.is_empty() {
+            attrs.push((path, value.to_string()));
+        }
+    }
+    attrs.sort();
+    attrs
+}
+
+/// A one-line YAML scalar's value: a quoted one up to its closing quote (any
+/// comment after it dropped), a plain one with its trailing comment stripped.
+fn plain_scalar(value: &str) -> &str {
+    for quote in ['"', '\''] {
+        if let Some(rest) = value.strip_prefix(quote) {
+            return rest.find(quote).map_or(rest, |end| &rest[..end]);
+        }
+    }
+    strip_comment(value, false)
 }
 
 /// Build a `claude_md` surface — always-on context paid every session, so its
@@ -119,6 +175,7 @@ pub fn claude_md_surface(id: &str, config_path: &str, content: &str, scope: &Sco
         static_tokens: Some(tokens),
         startup_tokens: Some(tokens),
         load_mode: LoadMode::StartupFull,
+        attrs: Vec::new(),
     }
 }
 
@@ -187,6 +244,54 @@ fn frontmatter_description(content: &str) -> Option<String> {
     // quote may sit on the last continuation line.
     let value = folded.join(" ");
     Some(unquote(&value).to_string())
+}
+
+/// The friction categories a surface declares it targets, from cclens's own
+/// `cclens-targets:` frontmatter key — an inline `[a, b]` list, a block list,
+/// or one scalar (`docs/specs/config-format.md`). Empty when undeclared.
+pub fn frontmatter_targets(content: &str) -> Vec<String> {
+    const KEY: &str = "cclens-targets:";
+    let Some(block) = frontmatter(content) else {
+        return Vec::new();
+    };
+    let mut lines = block.lines().skip_while(|line| !line.starts_with(KEY));
+    let Some(first) = lines.next() else {
+        return Vec::new();
+    };
+    let value = target_scalar(first[KEY.len()..].trim());
+    let items: Vec<&str> =
+        if let Some(inner) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+            inner.split(',').collect()
+        } else if value.is_empty() {
+            // Blank and comment lines are legal inside a YAML block sequence;
+            // only another key ends it.
+            lines
+                .map(str::trim_start)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map_while(|line| line.strip_prefix("- "))
+                .map(target_scalar)
+                .collect()
+        } else {
+            vec![value]
+        };
+    items
+        .into_iter()
+        .map(|item| unquote(item.trim()).to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// One target value without its trailing comment. A quoted value ends at its
+/// closing quote, so a comment after it goes too — `strip_comment` keeps a
+/// quoted value whole, because a description's quotes may span lines.
+fn target_scalar(value: &str) -> &str {
+    let value = value.trim();
+    match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => value[1..]
+            .find(quote)
+            .map_or(value, |close| &value[..close + 2]),
+        _ => strip_comment(value, false),
+    }
 }
 
 /// Drop a plain scalar's trailing YAML comment — a `#` that opens the value or
@@ -319,23 +424,39 @@ pub fn read_claude_md_surfaces(
     scope: &Scope,
     home: Option<&Path>,
 ) -> Vec<Surface> {
+    walk_claude_md(files, scope, home, &HashSet::new())
+}
+
+/// `read_claude_md_surfaces`, except that a file whose resolved path is in
+/// `weighed_elsewhere` is not catalogued — another scope already weighs it —
+/// while its imports are still followed, because a relative import resolves
+/// against the path it was reached by and can lead to files the other scope
+/// never reads.
+fn walk_claude_md(
+    files: &[(&Path, &str)],
+    scope: &Scope,
+    home: Option<&Path>,
+    weighed_elsewhere: &HashSet<PathBuf>,
+) -> Vec<Surface> {
     let mut seen = HashSet::new();
     let mut surfaces = Vec::new();
     let mut pending = Vec::new();
     for &(path, id) in files {
         let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if !seen.insert(resolved) {
+        if !seen.insert(resolved.clone()) {
             continue;
         }
         let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
-        surfaces.push(claude_md_surface(
-            id,
-            &path.display().to_string(),
-            &content,
-            scope,
-        ));
+        if !weighed_elsewhere.contains(&resolved) {
+            surfaces.push(claude_md_surface(
+                id,
+                &path.display().to_string(),
+                &content,
+                scope,
+            ));
+        }
         let root = path.parent().unwrap_or(Path::new("")).to_path_buf();
         pending.push((path.to_path_buf(), content, root, 0));
     }
@@ -355,19 +476,21 @@ pub fn read_claude_md_surfaces(
             let Ok(resolved) = fs::canonicalize(&target) else {
                 continue;
             };
-            if !resolved.is_file() || !seen.insert(resolved) {
+            if !resolved.is_file() || !seen.insert(resolved.clone()) {
                 continue;
             }
             let Ok(imported) = fs::read_to_string(&target) else {
                 continue;
             };
-            let shown = target.strip_prefix(&root).unwrap_or(&target);
-            surfaces.push(claude_md_surface(
-                &format!("@{}", shown.display()),
-                &target.display().to_string(),
-                &imported,
-                scope,
-            ));
+            if !weighed_elsewhere.contains(&resolved) {
+                let shown = target.strip_prefix(&root).unwrap_or(&target);
+                surfaces.push(claude_md_surface(
+                    &format!("@{}", shown.display()),
+                    &target.display().to_string(),
+                    &imported,
+                    scope,
+                ));
+            }
             pending.push((target, imported, root.clone(), hops + 1));
         }
     }
@@ -379,23 +502,71 @@ pub fn read_claude_md_surfaces(
 /// the in-repo `CLAUDE.md` / `AGENTS.md` (with their `@import`s) and
 /// `.mcp.json` (`docs/specs/config-format.md`). `home` resolves a `~/` import.
 /// A root with none of these yields nothing.
-pub fn read_project_surfaces(root: &Path, project: &str, home: Option<&Path>) -> Vec<Surface> {
+///
+/// `config_root` is the global config root (`claude_config_dir`). Whatever in
+/// the project resolves to it — the whole `.claude` of a session run from the
+/// home directory, or a file the global `CLAUDE.md` already puts in context —
+/// is global config already and is not catalogued a second time under the
+/// project.
+pub fn read_project_surfaces(
+    root: &Path,
+    project: &str,
+    home: Option<&Path>,
+    config_root: Option<&Path>,
+) -> Vec<Surface> {
     let scope = Scope::Project(project.to_string());
     let claude = root.join(".claude");
-    let mut surfaces = read_skill_surfaces(&claude.join("skills"), &scope);
-    surfaces.extend(read_rule_surfaces(&claude.join("rules"), &scope));
-    surfaces.extend(read_agent_surfaces(&claude.join("agents"), &scope));
+    let mut surfaces = Vec::new();
+    if !config_root.is_some_and(|config| same_file(&claude, config)) {
+        surfaces.extend(read_skill_surfaces(&claude.join("skills"), &scope));
+        surfaces.extend(read_rule_surfaces(&claude.join("rules"), &scope));
+        surfaces.extend(read_agent_surfaces(&claude.join("agents"), &scope));
+    }
     surfaces.extend(read_mcp_server_surfaces(&root.join(".mcp.json"), &scope));
+    surfaces.extend(read_hook_surfaces(
+        &[
+            claude.join("settings.json"),
+            claude.join("settings.local.json"),
+        ],
+        &scope,
+    ));
     // A repo that serves both agent conventions usually ships `AGENTS.md` as a
     // symlink to `CLAUDE.md`; listing `CLAUDE.md` first makes it the one that
     // is reported when the pair resolves to one file.
     let (claude_md, agents_md) = (root.join("CLAUDE.md"), root.join("AGENTS.md"));
-    surfaces.extend(read_claude_md_surfaces(
+    surfaces.extend(walk_claude_md(
         &[(&claude_md, "CLAUDE.md"), (&agents_md, "AGENTS.md")],
         &scope,
         home,
+        &global_claude_md_files(config_root, home),
     ));
     surfaces
+}
+
+/// The resolved paths of every file the global `CLAUDE.md` puts in context —
+/// itself and its imports — which the global scope already weighs.
+fn global_claude_md_files(config_root: Option<&Path>, home: Option<&Path>) -> HashSet<PathBuf> {
+    let Some(config_root) = config_root else {
+        return HashSet::new();
+    };
+    read_claude_md_surfaces(
+        &[(&config_root.join("CLAUDE.md"), "global")],
+        &Scope::Global,
+        home,
+    )
+    .iter()
+    .filter_map(|surface| fs::canonicalize(&surface.config_path).ok())
+    .collect()
+}
+
+/// Whether two paths name one file or directory once symlinks, `..` and
+/// separator spelling are resolved. A path that does not exist names nothing,
+/// so it matches nothing.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Read MCP server declarations from an `mcp.json` (top-level `mcpServers`
@@ -428,13 +599,106 @@ pub fn read_mcp_server_surfaces(mcp_json: &Path, scope: &Scope) -> Vec<Surface> 
             // from local config — unknown, never a false zero.
             startup_tokens: None,
             load_mode: LoadMode::ToolSchema,
+            attrs: Vec::new(),
         })
+        .collect()
+}
+
+/// Parse the `hooks` of one `settings.json` into surfaces, one per entry of
+/// `hooks.<Event>[].hooks[]`. The id is the core's `<Event>[<matcher>]
+/// <command>` (`HookDef::id`); an entry with no `command` is named by its type.
+/// A hook injects no text of its own, so its weight is unknown and its startup
+/// cost zero (`docs/specs/config-format.md`). Unreadable text yields nothing.
+pub fn hook_surfaces(settings: &str, config_path: &str, scope: &Scope) -> Vec<Surface> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(settings) else {
+        return Vec::new();
+    };
+    let Some(events) = value.get("hooks").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut surfaces = Vec::new();
+    for (event, groups) in events {
+        for group in groups.as_array().into_iter().flatten() {
+            let matcher = group
+                .get("matcher")
+                .and_then(|m| m.as_str())
+                .map(String::from);
+            for hook in group
+                .get("hooks")
+                .and_then(|h| h.as_array())
+                .into_iter()
+                .flatten()
+            {
+                let command = match hook.get("command").and_then(|c| c.as_str()) {
+                    Some(command) => command.to_string(),
+                    // Named by what it runs, so two such hooks in one place stay
+                    // two surfaces rather than collapsing into one type label.
+                    None => {
+                        let kind = hook.get("type").and_then(|t| t.as_str()).unwrap_or("?");
+                        let body = ["prompt", "url"]
+                            .into_iter()
+                            .find_map(|key| hook.get(key).and_then(|v| v.as_str()))
+                            .unwrap_or_default();
+                        format!("({kind}) {}", hook_body_label(body))
+                            .trim_end()
+                            .to_string()
+                    }
+                };
+                let def = HookDef {
+                    event: event.clone(),
+                    matcher: matcher.clone(),
+                    command,
+                };
+                surfaces.push(Surface {
+                    kind: "hook".to_string(),
+                    id: def.id(),
+                    scope: scope.clone(),
+                    config_path: config_path.to_string(),
+                    static_tokens: None,
+                    startup_tokens: Some(0),
+                    load_mode: LoadMode::OnDemand,
+                    attrs: Vec::new(),
+                });
+            }
+        }
+    }
+    surfaces
+}
+
+/// A no-command hook's definition as an id fragment: whitespace-collapsed, and
+/// past 80 characters cut and suffixed with a hash of the whole text, so two
+/// definitions sharing a long opening stay two hooks. The hash need not be
+/// stable across releases — ids are rebuilt from config on every analyze and
+/// nothing stored is keyed by them.
+fn hook_body_label(body: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    const SHOWN: usize = 80;
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= SHOWN {
+        return collapsed;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    collapsed.hash(&mut hasher);
+    let shown: String = collapsed.chars().take(SHOWN).collect();
+    format!("{shown}… #{:08x}", hasher.finish() as u32)
+}
+
+/// Read the hooks of every settings file of one scope, in order. A hook
+/// declared in more than one of them (a project's shared and local settings)
+/// is one surface, kept from the first file.
+pub fn read_hook_surfaces(settings_files: &[PathBuf], scope: &Scope) -> Vec<Surface> {
+    let mut seen = HashSet::new();
+    settings_files
+        .iter()
+        .filter_map(|path| Some((path, fs::read_to_string(path).ok()?)))
+        .flat_map(|(path, text)| hook_surfaces(&text, &path.display().to_string(), scope))
+        .filter(|surface| seen.insert(surface.id.clone()))
         .collect()
 }
 
 /// Sanitize an MCP server name to the id form Claude Code uses in tool names:
 /// characters outside `[A-Za-z0-9_-]` (notably `:`) become `_`.
-fn sanitize_mcp_server_id(name: &str) -> String {
+pub fn sanitize_mcp_server_id(name: &str) -> String {
     name.chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
@@ -640,6 +904,47 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_keeps_the_frontmatter_keys_that_shape_its_runs() {
+        let content = "---\nname: explorer\ndescription: looks around\nmodel: sonnet # cheap\n\
+                       omitClaudeMd: true\nautoCompactWindow: 50000\nexperimental:\n  cacheTtl: \"1h\"\n\
+                       color: blue\n---\nbody";
+        let surface = agent_surface("explorer", "/c/explorer.md", content, &Scope::Global);
+        assert_eq!(
+            surface.attrs,
+            vec![
+                ("autoCompactWindow".to_string(), "50000".to_string()),
+                ("experimental.cacheTtl".to_string(), "1h".to_string()),
+                ("model".to_string(), "sonnet".to_string()),
+                ("omitClaudeMd".to_string(), "true".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_quoted_agent_value_drops_the_comment_after_its_closing_quote() {
+        let content = "---\ndescription: x\nmodel: \"inherit\" # follow caller\n---\nbody";
+        let surface = agent_surface("explorer", "/c/explorer.md", content, &Scope::Global);
+        assert_eq!(
+            surface.attrs,
+            vec![("model".to_string(), "inherit".to_string())]
+        );
+    }
+
+    #[test]
+    fn an_agent_declaring_none_of_those_keys_has_no_attrs() {
+        let content = "---\ndescription: looks around\n---\nmodel: not frontmatter";
+        let surface = agent_surface("explorer", "/c/explorer.md", content, &Scope::Global);
+        assert!(surface.attrs.is_empty());
+    }
+
+    #[test]
+    fn an_indented_model_key_belongs_to_a_nested_mapping() {
+        let content = "---\ndescription: x\nhooks:\n  model: haiku\n---\nbody";
+        let surface = agent_surface("explorer", "/c/explorer.md", content, &Scope::Global);
+        assert!(surface.attrs.is_empty());
+    }
+
+    #[test]
     fn an_always_on_rule_pays_its_whole_text_at_startup() {
         let surface = rule_surface("convention", "/cfg/convention.md", "abcd", &Scope::Global);
         assert_eq!(surface.startup_tokens, Some(1));
@@ -723,7 +1028,7 @@ mod tests {
         )
         .unwrap();
 
-        let surfaces = read_project_surfaces(&root, "alpha", None);
+        let surfaces = read_project_surfaces(&root, "alpha", None, None);
         fs::remove_dir_all(&root).ok();
 
         let has = |kind: &str, id: &str| surfaces.iter().any(|s| s.kind == kind && s.id == id);
@@ -757,7 +1062,7 @@ mod tests {
         fs::write(root.join("CLAUDE.md"), "project claude md").unwrap();
         std::os::unix::fs::symlink("CLAUDE.md", root.join("AGENTS.md")).unwrap();
 
-        let surfaces = read_project_surfaces(&root, "alpha", None);
+        let surfaces = read_project_surfaces(&root, "alpha", None, None);
         fs::remove_dir_all(&root).ok();
 
         let claude_mds: Vec<_> = surfaces.iter().filter(|s| s.kind == "claude_md").collect();
@@ -782,7 +1087,7 @@ mod tests {
         fs::write(root.join("CLAUDE.md"), "project claude md").unwrap();
         fs::write(root.join("AGENTS.md"), "project agents md").unwrap();
 
-        let surfaces = read_project_surfaces(&root, "alpha", None);
+        let surfaces = read_project_surfaces(&root, "alpha", None, None);
         fs::remove_dir_all(&root).ok();
 
         let mut ids: Vec<_> = surfaces
@@ -792,6 +1097,35 @@ mod tests {
             .collect();
         ids.sort();
         assert_eq!(ids, ["AGENTS.md", "CLAUDE.md"]);
+    }
+
+    #[test]
+    fn declared_targets_read_as_an_inline_list_a_block_list_or_a_scalar() {
+        let inline = "---\ncclens-targets: [edit-precondition, \"path-not-found\"]\n---\nbody";
+        assert_eq!(
+            frontmatter_targets(inline),
+            ["edit-precondition", "path-not-found"]
+        );
+        let block = "---\npaths:\n  - \"src/**\"\ncclens-targets:\n  - blocked-by-hook # sed/awk\n  - timeout\ndescription: x\n---\n";
+        assert_eq!(frontmatter_targets(block), ["blocked-by-hook", "timeout"]);
+        let quoted = "---\ncclens-targets:\n  - \"timeout\" # why\n  - 'path-not-found'\n---\n";
+        assert_eq!(frontmatter_targets(quoted), ["timeout", "path-not-found"]);
+        let quoted_scalar = "---\ncclens-targets: \"timeout\" # why\n---\n";
+        assert_eq!(frontmatter_targets(quoted_scalar), ["timeout"]);
+        let commented = "---\ncclens-targets:\n  # what the rule is for\n  - timeout\n\n  - path-not-found\nname: x\n---\n";
+        assert_eq!(
+            frontmatter_targets(commented),
+            ["timeout", "path-not-found"]
+        );
+        let scalar = "---\ncclens-targets: timeout\n---\n";
+        assert_eq!(frontmatter_targets(scalar), ["timeout"]);
+    }
+
+    #[test]
+    fn no_declaration_means_no_targets() {
+        assert!(frontmatter_targets("# rule body").is_empty());
+        assert!(frontmatter_targets("---\npaths:\n  - x\n---\n").is_empty());
+        assert!(frontmatter_targets("---\ncclens-targets: []\n---\n").is_empty());
     }
 
     /// An empty scratch directory unique to the calling test.
@@ -804,6 +1138,146 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A synthetic home whose `.claude` holds one skill, rule and agent, plus a
+    /// `CLAUDE.md` of its own at the home root.
+    fn home_with_global_config(name: &str) -> PathBuf {
+        let home = scratch_dir(name);
+        let claude = home.join(".claude");
+        fs::create_dir_all(claude.join("skills/deploy")).unwrap();
+        fs::write(claude.join("skills/deploy/SKILL.md"), "deploy skill").unwrap();
+        fs::create_dir_all(claude.join("rules")).unwrap();
+        fs::write(claude.join("rules/tdd.md"), "# tdd").unwrap();
+        fs::create_dir_all(claude.join("agents")).unwrap();
+        fs::write(claude.join("agents/explorer.md"), "explorer agent").unwrap();
+        fs::write(claude.join("CLAUDE.md"), "global claude md").unwrap();
+        home
+    }
+
+    fn kinds_and_ids(surfaces: &[Surface]) -> Vec<(&str, &str)> {
+        let mut pairs: Vec<_> = surfaces
+            .iter()
+            .map(|s| (s.kind.as_str(), s.id.as_str()))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    #[test]
+    fn a_project_whose_claude_dir_is_the_config_root_adds_no_copy_of_it() {
+        // A session run from $HOME has $HOME as its root; reading $HOME/.claude
+        // as project config would duplicate every global surface as a project
+        // row that shadows the global one for that project's sessions.
+        let home = home_with_global_config("home-root");
+
+        let surfaces = read_project_surfaces(&home, "home", None, Some(&home.join(".claude")));
+        fs::remove_dir_all(&home).ok();
+
+        assert_eq!(kinds_and_ids(&surfaces), []);
+    }
+
+    #[test]
+    fn the_home_project_keeps_its_own_files_outside_the_config_root() {
+        // $HOME/CLAUDE.md is a different file from ~/.claude/CLAUDE.md and is
+        // loaded on top of it, so it remains that project's surface.
+        let home = home_with_global_config("home-own-files");
+        fs::write(home.join("CLAUDE.md"), "home claude md").unwrap();
+        fs::write(
+            home.join(".mcp.json"),
+            r#"{"mcpServers":{"playwright":{}}}"#,
+        )
+        .unwrap();
+
+        let surfaces = read_project_surfaces(&home, "home", None, Some(&home.join(".claude")));
+        fs::remove_dir_all(&home).ok();
+
+        assert_eq!(
+            kinds_and_ids(&surfaces),
+            [("claude_md", "CLAUDE.md"), ("mcp_server", "playwright")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_root_named_through_a_symlink_is_still_the_same_root() {
+        // CLAUDE_CONFIG_DIR may name the tree through a symlink; the project's
+        // `.claude` is the same directory all the same.
+        let home = home_with_global_config("home-symlink");
+        let link = home.join("config-link");
+        std::os::unix::fs::symlink(home.join(".claude"), &link).unwrap();
+
+        let surfaces = read_project_surfaces(&home, "home", None, Some(&link));
+        fs::remove_dir_all(&home).ok();
+
+        assert_eq!(kinds_and_ids(&surfaces), []);
+    }
+
+    #[test]
+    fn a_home_claude_dir_is_project_config_when_the_config_root_is_elsewhere() {
+        // With CLAUDE_CONFIG_DIR pointing elsewhere, Claude Code treats
+        // $HOME/.claude as an ordinary project directory, and so do we.
+        let home = home_with_global_config("home-elsewhere");
+        let elsewhere = home.join("relocated");
+        fs::create_dir_all(&elsewhere).unwrap();
+
+        let surfaces = read_project_surfaces(&home, "home", None, Some(&elsewhere));
+        fs::remove_dir_all(&home).ok();
+
+        assert_eq!(
+            kinds_and_ids(&surfaces),
+            [("agent", "explorer"), ("rule", "tdd"), ("skill", "deploy")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_claude_md_linked_to_the_global_one_is_not_counted_again() {
+        // A symlink into the config root is the global CLAUDE.md, which the
+        // global scope already weighs.
+        let home = home_with_global_config("home-md-link");
+        std::os::unix::fs::symlink(".claude/CLAUDE.md", home.join("CLAUDE.md")).unwrap();
+
+        let surfaces = read_project_surfaces(&home, "home", None, Some(&home.join(".claude")));
+        fs::remove_dir_all(&home).ok();
+
+        assert_eq!(kinds_and_ids(&surfaces), []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn imports_of_a_project_link_to_the_global_claude_md_are_still_followed() {
+        // A relative import resolves against the link's own directory, so from
+        // the project it can reach a file the global side never does.
+        let home = home_with_global_config("home-md-link-import");
+        fs::write(home.join(".claude/CLAUDE.md"), "@instructions.md").unwrap();
+        fs::write(home.join("instructions.md"), "home instructions").unwrap();
+        std::os::unix::fs::symlink(".claude/CLAUDE.md", home.join("CLAUDE.md")).unwrap();
+
+        let surfaces = read_project_surfaces(&home, "home", None, Some(&home.join(".claude")));
+        fs::remove_dir_all(&home).ok();
+
+        assert_eq!(
+            kinds_and_ids(&surfaces),
+            [("claude_md", "@instructions.md")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_global_claude_md_already_imports_is_not_counted_again() {
+        // A `~/` import resolves to one file from either side; the global scope
+        // weighs it, so the project must not book it a second time.
+        let home = home_with_global_config("home-md-link-shared");
+        fs::write(home.join(".claude/CLAUDE.md"), "@~/shared.md").unwrap();
+        fs::write(home.join("shared.md"), "shared instructions").unwrap();
+        std::os::unix::fs::symlink(".claude/CLAUDE.md", home.join("CLAUDE.md")).unwrap();
+
+        let surfaces =
+            read_project_surfaces(&home, "home", Some(&home), Some(&home.join(".claude")));
+        fs::remove_dir_all(&home).ok();
+
+        assert_eq!(kinds_and_ids(&surfaces), []);
     }
 
     #[test]
@@ -905,7 +1379,7 @@ mod tests {
         fs::write(root.join("CLAUDE.md"), "@AGENTS.md").unwrap();
         fs::write(root.join("AGENTS.md"), "project agents md").unwrap();
 
-        let surfaces = read_project_surfaces(&root, "alpha", None);
+        let surfaces = read_project_surfaces(&root, "alpha", None, None);
         fs::remove_dir_all(&root).ok();
 
         let mut ids: Vec<_> = surfaces
@@ -927,5 +1401,100 @@ mod tests {
             agent_surface("explorer", "/c/explorer.md", "x", &Scope::Global).load_mode,
             LoadMode::StartupDescription
         );
+    }
+
+    #[test]
+    fn every_hook_command_is_its_own_surface() {
+        let settings = r#"{"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "/tmp/example/a.sh"},
+                {"type": "command", "command": "/tmp/example/b.sh"}]},
+            {"matcher": "Edit|Write", "hooks": [
+                {"type": "command", "command": "/tmp/example/a.sh"}]}],
+          "Stop": [{"hooks": [{"type": "command", "command": "notify"}]}]}}"#;
+        let mut ids: Vec<String> = hook_surfaces(settings, "/c/settings.json", &Scope::Global)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [
+                "PreToolUse[Bash] /tmp/example/a.sh",
+                "PreToolUse[Bash] /tmp/example/b.sh",
+                "PreToolUse[Edit|Write] /tmp/example/a.sh",
+                "Stop[*] notify",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hook_costs_nothing_at_startup_and_loads_on_demand() {
+        let settings =
+            r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "notify"}]}]}}"#;
+        let surface = &hook_surfaces(settings, "/c/settings.json", &Scope::Global)[0];
+        assert_eq!(surface.kind, "hook");
+        assert_eq!(surface.load_mode, LoadMode::OnDemand);
+        assert_eq!(surface.startup_tokens, Some(0));
+        assert_eq!(surface.static_tokens, None);
+    }
+
+    #[test]
+    fn a_hook_without_a_command_is_named_by_its_type_and_definition() {
+        let settings = r#"{"hooks": {"Stop": [{"hooks": [{"type": "prompt", "prompt": "check  the\nwork"}]}]}}"#;
+        let surfaces = hook_surfaces(settings, "/c/settings.json", &Scope::Global);
+        assert_eq!(surfaces[0].id, "Stop[*] (prompt) check the work");
+    }
+
+    #[test]
+    fn two_different_prompt_hooks_stay_two_surfaces() {
+        let settings = r#"{"hooks": {"Stop": [{"hooks": [
+            {"type": "prompt", "prompt": "check tests"},
+            {"type": "prompt", "prompt": "check docs"}]}]}}"#;
+        let surfaces = read_hook_surfaces_from_text(settings);
+        assert_eq!(surfaces.len(), 2);
+    }
+
+    #[test]
+    fn prompt_hooks_sharing_a_long_opening_stay_two_surfaces() {
+        let opening = "check ".repeat(20);
+        let settings = format!(
+            r#"{{"hooks": {{"Stop": [{{"hooks": [
+                {{"type": "prompt", "prompt": "{opening} tests"}},
+                {{"type": "prompt", "prompt": "{opening} docs"}}]}}]}}}}"#
+        );
+        assert_eq!(read_hook_surfaces_from_text(&settings).len(), 2);
+    }
+
+    fn read_hook_surfaces_from_text(settings: &str) -> Vec<Surface> {
+        let dir = scratch_dir("hooks-prompt-pair");
+        let path = dir.join("settings.json");
+        fs::write(&path, settings).unwrap();
+        let surfaces = read_hook_surfaces(&[path], &Scope::Global);
+        fs::remove_dir_all(&dir).ok();
+        surfaces
+    }
+
+    #[test]
+    fn settings_without_hooks_or_unreadable_yield_nothing() {
+        assert!(hook_surfaces(r#"{"permissions": {}}"#, "s", &Scope::Global).is_empty());
+        assert!(hook_surfaces("not json", "s", &Scope::Global).is_empty());
+    }
+
+    #[test]
+    fn a_hook_in_both_project_settings_files_is_one_surface() {
+        let root = scratch_dir("hooks-shared-and-local");
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        let settings =
+            r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "notify"}]}]}}"#;
+        fs::write(root.join(".claude/settings.json"), settings).unwrap();
+        fs::write(root.join(".claude/settings.local.json"), settings).unwrap();
+
+        let surfaces = read_project_surfaces(&root, "alpha", None, None);
+        fs::remove_dir_all(&root).ok();
+
+        let hooks: Vec<_> = surfaces.iter().filter(|s| s.kind == "hook").collect();
+        assert_eq!(hooks.len(), 1);
+        assert_eq!(hooks[0].scope, Scope::Project("alpha".into()));
     }
 }

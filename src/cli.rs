@@ -9,27 +9,55 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::adapter::config::{
-    claude_config_dir, read_agent_surfaces, read_claude_md_surfaces, read_mcp_server_surfaces,
-    read_project_surfaces, read_rule_surfaces, read_skill_surfaces,
+    claude_config_dir, read_agent_surfaces, read_claude_md_surfaces, read_hook_surfaces,
+    read_mcp_server_surfaces, read_project_surfaces, read_rule_surfaces, read_skill_surfaces,
 };
+use crate::adapter::history::config_changes;
+use crate::adapter::prompt_cache::extract_prompt_cache;
+use crate::adapter::request_shape::extract_tool_context;
 use crate::adapter::transcript::{
-    count_permission_denials, extract_prompt_pointers, extract_tool_errors, extract_work_events,
-    parse_session, parse_subagent_sidecar, session_cwd, subagent_id_from_file_name,
-    subagent_prompt_id, subagent_sidecar_path, subagents_dir,
+    DecodedTranscript, HookActivity, count_permission_denials, count_tool_calls, decode_transcript,
+    extract_context_loads, extract_hook_activity, extract_prompt_pointers, extract_tool_errors,
+    extract_work_events, parse_session, parse_subagent_sidecar, prompt_tokens, session_cwd,
+    subagent_id_from_file_name, subagent_prompt_id, subagent_sidecar_path, subagents_dir,
 };
 use crate::core::bucket::{Bucket, JST_OFFSET_SECS, bucket_label};
+use crate::core::cache::{DEFAULT_MIN_REUSE, observe_cache};
+use crate::core::context_load::{
+    ContextLoad, LoadTuning, LoadVerdict, load_verdict, load_wedge, tokens_paid,
+};
+use crate::core::effect::{
+    Effect, Flag, Params as EffectParams, Verdict, compare as compare_effect,
+};
 use crate::core::friction::ErrorCategory;
+use crate::core::hook::{
+    CallResult, CatalogHook, HookDef, HookOutcome, HookTrace, HookUsage, Step, Unattributed,
+    retry_calls, rollup, standing_context, trigger_count,
+};
 use crate::core::optimize as optimize_mod;
 use crate::core::scope::{ScopeFilter, split_friction};
 use crate::core::span::{DEFAULT_IDLE_GAP_MS, SessionStart, extract_spans, session_start};
-use crate::core::subagent::{SplitCoverage, SubagentRun, link_runs};
-use crate::core::surface::{
-    LoadMode, Scope, StartupSavings, Surface, Wedge, classify_wedge, is_usage_measurable,
-    on_demand_tokens, startup_savings,
+use crate::core::subagent::{
+    AgentModelChoice, ModelChoice, SplitCoverage, SubagentRun, caller_models, link_runs,
+    model_choice_by_agent,
 };
-use crate::core::thrash::detect_thrash;
-use crate::core::usage::{attribute_subagents, extract_usage_events, output_tokens};
-use crate::store::{SessionMeta, Store};
+use crate::core::surface::{
+    LoadMode, Scope, StartupSavings, Surface, Wedge, classify_wedge, on_demand_tokens,
+    startup_savings,
+};
+use crate::core::thrash::{
+    BashOutcome, check_key, check_outcome, count_unsandboxed_retries, detect_check_loops,
+    detect_thrash,
+};
+use crate::core::tool_load::{
+    TOOL_LOAD_THRESHOLDS, ToolLoadWedge, ToolLoadWedgeKind, tool_load_wedges,
+};
+use crate::core::usage::{attribute_subagents, extract_usage_events, output_tokens, run_model};
+use crate::store::{
+    AgentModelCost, Decomposition, McpServerCost, SessionMeta, Store, WorkRow, canonical_path,
+};
+
+mod cache_view;
 
 #[derive(Parser)]
 #[command(
@@ -114,6 +142,24 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// How often each rule (and CLAUDE.md) was actually loaded into context —
+    /// and which path-conditional rules never fire or fire in almost every
+    /// session.
+    Rules {
+        /// Show one config layer only: global (~/.claude) | project (all
+        /// projects' own config) | project:<slug> (one project's).
+        #[arg(long)]
+        scope: Option<String>,
+        /// Output format: table | markdown | json.
+        #[arg(long)]
+        format: Option<String>,
+        /// Read the store as-is; skip the automatic refresh.
+        #[arg(long)]
+        frozen: bool,
+        /// Store path (default: $XDG_STATE_HOME/cclens/cclens.db).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// What every session pays in context before any work starts, and how
     /// much of that comes from your own config files vs Claude Code itself.
     Overhead {
@@ -159,10 +205,64 @@ enum Command {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// What each configured hook costs and catches: how often its matcher
+    /// selected a call, how often it blocked, its run time, the context it
+    /// injected, and how many calls each block cost before the work moved on.
+    Hooks {
+        /// Show one config layer only: global, project, or project:<slug>.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Output format: table | markdown | json.
+        #[arg(long)]
+        format: Option<String>,
+        /// Read the store as-is; skip the automatic refresh.
+        #[arg(long)]
+        frozen: bool,
+        /// Store path (default: $XDG_STATE_HOME/cclens/cclens.db).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// How well the prompt cache held: hit rate, the tokens re-written after the
+    /// cache broke, why it broke, and which MCP servers or tools keep breaking it.
+    Cache {
+        /// Rows of the main table: session | project | year | month | week | day |
+        /// hour (JST). Default: project.
+        #[arg(long)]
+        by: Option<String>,
+        /// Output format: table | markdown | json.
+        #[arg(long)]
+        format: Option<String>,
+        /// Read the store as-is; skip the automatic refresh.
+        #[arg(long)]
+        frozen: bool,
+        /// Store path (default: $XDG_STATE_HOME/cclens/cclens.db).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// Files Claude kept re-editing in rapid bursts — where it got stuck
     /// retrying instead of making progress.
     Stuck {
         /// Output format: table | markdown.
+        #[arg(long)]
+        format: Option<String>,
+        /// Read the store as-is; skip the automatic refresh.
+        #[arg(long)]
+        frozen: bool,
+        /// Store path (default: $XDG_STATE_HOME/cclens/cclens.db).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Did a config change reduce the failures it was written for? Friction
+    /// rates in the sessions before vs after each rule's last change.
+    Effect {
+        /// Surface kind to compare: rule (default), skill, claude_md, or
+        /// all.
+        #[arg(long, default_value = "rule")]
+        kind: String,
+        /// Longest span compared on each side of the change, in days.
+        #[arg(long, default_value_t = 28)]
+        window: i64,
+        /// Output format: table | markdown | json.
         #[arg(long)]
         format: Option<String>,
         /// Read the store as-is; skip the automatic refresh.
@@ -275,6 +375,17 @@ where
             frozen,
             &resolve_db(db)?,
         ),
+        Command::Rules {
+            scope,
+            format,
+            frozen,
+            db,
+        } => rules(
+            &parse_scope(scope.as_deref())?,
+            parse_format(format.as_deref())?,
+            frozen,
+            &resolve_db(db)?,
+        ),
         Command::Overhead { format, frozen, db } => {
             overhead(parse_format(format.as_deref())?, frozen, &resolve_db(db)?)
         }
@@ -292,9 +403,44 @@ where
             frozen,
             &resolve_db(db)?,
         ),
+        Command::Hooks {
+            scope,
+            format,
+            frozen,
+            db,
+        } => hooks(
+            &parse_scope(scope.as_deref())?,
+            parse_format(format.as_deref())?,
+            frozen,
+            &resolve_db(db)?,
+        ),
+        Command::Cache {
+            by,
+            format,
+            frozen,
+            db,
+        } => cache_view::cache(
+            by.as_deref(),
+            parse_format(format.as_deref())?,
+            frozen,
+            &resolve_db(db)?,
+        ),
         Command::Stuck { format, frozen, db } => {
             stuck(parse_format(format.as_deref())?, frozen, &resolve_db(db)?)
         }
+        Command::Effect {
+            kind,
+            window,
+            format,
+            frozen,
+            db,
+        } => effect(
+            &kind,
+            window,
+            parse_format(format.as_deref())?,
+            frozen,
+            &resolve_db(db)?,
+        ),
         Command::Doctor {
             scope,
             format,
@@ -354,13 +500,7 @@ fn optimize(
 ) -> Result<()> {
     if !frozen {
         let stats = run_analyze(projects, db)?;
-        eprintln!(
-            "{}",
-            Style::stderr().dim(&format!(
-                "store: refreshed just now ({} transcript(s) re-analyzed, {} unchanged)",
-                stats.sessions, stats.skipped
-            ))
-        );
+        eprintln!("{}", Style::stderr().dim(&refresh_line(&stats)));
     }
     let store = Store::open(db).context("open store")?;
     let findings = collect_findings(&store)?;
@@ -547,6 +687,37 @@ fn collect_findings(store: &Store) -> Result<optimize_mod::Findings> {
         }
     }
 
+    // Failing-check loops, like thrash, belong to the session's project.
+    let mut loops_by_project: std::collections::HashMap<String, Vec<optimize_mod::CheckLoopLine>> =
+        std::collections::HashMap::new();
+    for found in detect_check_loops(&store.work_steps()?, MIN_CHECK_ROUNDS) {
+        let lines = loops_by_project.entry(found.project.clone()).or_default();
+        if lines.len() < 5 {
+            lines.push(optimize_mod::CheckLoopLine {
+                check: found.check,
+                rounds: found.rounds,
+                failures: found.failures,
+                resolved: found.resolved,
+            });
+        }
+    }
+
+    // Unsandboxed retries route by concentration, like a friction category.
+    let retries = count_unsandboxed_retries(&store.sandboxed_runs()?);
+    let retry_line = |filter: &ScopeFilter| {
+        let (total, after_sandbox_denial) = retries_in_scope(&retries, filter);
+        (total > 0).then_some(optimize_mod::RetryLine {
+            total,
+            after_sandbox_denial,
+        })
+    };
+    let retries_global = retry_line(&ScopeFilter::Global);
+    let mut retries_by_project: std::collections::HashMap<String, optimize_mod::RetryLine> =
+        retry_owner(&retries)
+            .and_then(|owner| Some((owner, retry_line(&ScopeFilter::Project(None))?)))
+            .into_iter()
+            .collect();
+
     // Config wedges, split by the surface's own scope.
     let scoped = config_wedges(store)?;
 
@@ -562,6 +733,8 @@ fn collect_findings(store: &Store) -> Result<optimize_mod::Findings> {
     let mut project_names: Vec<String> = owned_friction
         .keys()
         .chain(thrash_by_project.keys())
+        .chain(loops_by_project.keys())
+        .chain(retries_by_project.keys())
         .chain(scoped.projects.keys())
         .cloned()
         .collect::<std::collections::BTreeSet<_>>()
@@ -589,6 +762,8 @@ fn collect_findings(store: &Store) -> Result<optimize_mod::Findings> {
             optimize_mod::ProjectFindings {
                 friction,
                 thrash: thrash_by_project.remove(&project).unwrap_or_default(),
+                check_loops: loops_by_project.remove(&project).unwrap_or_default(),
+                unsandboxed_retries: retries_by_project.remove(&project),
                 unused: wedges.map(|w| w.unused.clone()).unwrap_or_default(),
                 always_on_heavy: wedges
                     .map(|w| w.always_on_heavy.clone())
@@ -605,7 +780,7 @@ fn collect_findings(store: &Store) -> Result<optimize_mod::Findings> {
             (
                 p.total_friction(),
                 p.unused.len() + p.always_on_heavy.len(),
-                p.thrash.len(),
+                p.thrash.len() + p.check_loops.len(),
             )
         };
         weight(b)
@@ -655,6 +830,7 @@ fn collect_findings(store: &Store) -> Result<optimize_mod::Findings> {
             0
         },
         friction_global,
+        unsandboxed_retries: retries_global,
         cd_pct,
         top_commands,
         hotspots,
@@ -695,7 +871,7 @@ fn config_wedges(store: &Store) -> Result<ScopedWedges> {
         global: WedgeRefs::default(),
         projects: std::collections::HashMap::new(),
     };
-    for entry in store.effective_catalog()? {
+    for entry in catalog_with_hook_uses(store)? {
         let refs = if entry.scope == "global" {
             &mut scoped.global
         } else {
@@ -703,7 +879,7 @@ fn config_wedges(store: &Store) -> Result<ScopedWedges> {
         };
         let load_mode = LoadMode::from_label(&entry.load_mode).unwrap_or(LoadMode::OnDemand);
         let static_tokens = entry.static_tokens.map(|t| t as u64);
-        if is_usage_measurable(&entry.kind) && entry.uses == 0 {
+        if entry.measurable && entry.uses == 0 {
             refs.unused.push(surface_ref(&entry, load_mode));
         }
         if load_mode.is_always_on() && static_tokens.is_some_and(|t| t >= HEAVY_TOKENS) {
@@ -770,6 +946,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
     }
     let store = open_for_read(db, frozen)?;
     let f = collect_findings(&store)?;
+    let cache = cache_view::CacheSummary::read(&store)?;
 
     if format == Format::Json {
         // The routed findings, filtered the same way the text form is: the
@@ -787,6 +964,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
         return emit_json(&serde_json::json!({
             "global": global,
             "projects": projects,
+            "prompt_cache": filter.includes_global().then(|| cache.json()),
         }));
     }
 
@@ -824,17 +1002,25 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
     struct Item {
         weight: i64,
         lines: Vec<String>,
+        /// Where the rest of this kind of problem is listed, for the note that
+        /// names what the truncation below dropped.
+        more: &'static str,
     }
     let mut items: Vec<Item> = Vec::new();
     for p in &visible {
-        if p.total_friction() == 0 {
+        let stuck_on_checks = !p.check_loops.is_empty() || p.unsandboxed_retries.is_some();
+        if p.total_friction() == 0 && !stuck_on_checks {
             continue;
         }
-        let mut lines = vec![format!(
-            "In {}, {} tool calls failed in recurring ways:",
-            style.bold(&display(p)),
-            style.warn(&p.total_friction().to_string())
-        )];
+        let mut lines = vec![if p.total_friction() > 0 {
+            format!(
+                "In {}, {} tool calls failed in recurring ways:",
+                style.bold(&display(p)),
+                style.warn(&p.total_friction().to_string())
+            )
+        } else {
+            format!("In {}, the work kept retrying:", style.bold(&display(p)))
+        }];
         for cat in p.friction.iter().take(3) {
             lines.push(format!(
                 "  {:>4}× {} {}",
@@ -854,13 +1040,36 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
                 worst.span_secs.div_euclid(60).max(1)
             ));
         }
+        if let Some(worst) = p.check_loops.first() {
+            lines.push(format!(
+                "  …and `{}` kept failing for {} fix rounds without stopping to ask{}.",
+                worst.check,
+                worst.rounds,
+                if worst.resolved { "" } else { " (never fixed)" }
+            ));
+        }
+        if let Some(retries) = p.unsandboxed_retries {
+            lines.push(format!(
+                "  …and {} commands were re-run with the sandbox off after failing in it \
+                 ({} after a sandbox refusal — allow those in the sandbox settings).",
+                retries.total, retries.after_sandbox_denial
+            ));
+        }
         lines.push(format!(
             "  Fix in this project's own CLAUDE.md / .claude — details: {}",
             style.command(&format!("cclens failures --scope project:{}", p.project))
         ));
         items.push(Item {
-            weight: p.total_friction(),
+            // Each failed fix round and each unsandboxed retry is a wasted turn,
+            // the same unit a recurring failure is weighed in.
+            weight: p.total_friction()
+                + p.check_loops
+                    .iter()
+                    .map(|c| i64::from(c.rounds))
+                    .sum::<i64>()
+                + p.unsandboxed_retries.map_or(0, |r| r.total),
             lines,
+            more: "cclens failures --scope project",
         });
     }
     if filter.includes_global() {
@@ -884,12 +1093,53 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
                         style.command("cclens failures --scope global")
                     ),
                 ],
+                more: "cclens failures --scope global",
+            });
+        }
+        // Weighed by the tokens it re-wrote, not by its break count: one break
+        // re-pays a whole prompt, so a count would rank it like a single failed
+        // tool call and let it fall off the list.
+        for surface in cache.recurring_surfaces() {
+            items.push(Item {
+                weight: surface.rebuilt_tokens,
+                lines: vec![
+                    format!(
+                        "{} changed the tool list mid-session and broke the prompt cache in {} \
+                         sessions ({} re-written tokens)",
+                        style.bold(&surface.surface),
+                        style.warn(&surface.sessions.to_string()),
+                        fmt_tokens(surface.rebuilt_tokens)
+                    ),
+                    format!(
+                        "  Make it available from the session's start — details: {}",
+                        style.command("cclens cache")
+                    ),
+                ],
+                more: "cclens cache",
+            });
+        }
+        if let Some(retries) = f.unsandboxed_retries {
+            items.push(Item {
+                weight: retries.total,
+                lines: vec![
+                    format!(
+                        "{} commands failed inside the Bash sandbox and were re-run with it \
+                         turned off — a turn each, and the re-run is unprotected.",
+                        style.warn(&retries.total.to_string())
+                    ),
+                    format!(
+                        "  {} of them followed a sandbox refusal; allowing those hosts/paths \
+                         in ~/.claude/settings.json `sandbox` removes them — details: {}",
+                        retries.after_sandbox_denial,
+                        style.command("cclens failures --scope global")
+                    ),
+                ],
+                more: "cclens failures --scope global",
             });
         }
     }
     items.sort_by_key(|item| std::cmp::Reverse(item.weight));
-    let dropped_items = items.len().saturating_sub(4);
-    items.truncate(4);
+    let dropped: Vec<Item> = items.split_off(items.len().min(4));
     if filter.includes_global() {
         if let Some(cd_pct) = f.cd_pct.filter(|pct| *pct >= 25) {
             items.push(Item {
@@ -899,6 +1149,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
                      convention in your global CLAUDE.md would cut the churn.",
                     style.warn(&format!("{cd_pct}%"))
                 )],
+                more: "",
             });
         }
         if let (Some(steer), Some(correct)) = (f.steer_pct, f.correct_pct)
@@ -911,6 +1162,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
                      clearer upfront specs could cut. Details: {}",
                     style.command("cclens prompts")
                 )],
+                more: "",
             });
         }
     }
@@ -927,11 +1179,19 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
         }
     }
     // Never truncate silently (reporting honesty, cli.md).
-    if dropped_items > 0 {
+    if !dropped.is_empty() {
+        let mut more: Vec<&str> = dropped.iter().map(|item| item.more).collect();
+        more.sort_unstable();
+        more.dedup();
         println!(
             "  {}",
             style.dim(&format!(
-                "… and {dropped_items} smaller recurring problem(s) — see `cclens failures --scope project`"
+                "… and {} smaller recurring problem(s) — see {}",
+                dropped.len(),
+                more.iter()
+                    .map(|command| format!("`{command}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))
         );
     }
@@ -961,6 +1221,9 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
             fmt_tokens(f.sub_tokens),
             f.sub_agents
         );
+        for line in cache.doctor_lines(&style) {
+            println!("  {line}");
+        }
         warn_missing_agent_split(&f.agent_split);
         for line in doctor_agent_lines(&f, &style.command("cclens usage")) {
             if line.starts_with('…') {
@@ -1191,6 +1454,7 @@ fn stuck(format: Format, frozen: bool, db: &Path) -> Result<()> {
     const MIN_EDITS: u32 = 4;
     let store = open_for_read(db, frozen)?;
     let episodes = detect_thrash(&store.file_edits()?, GAP_SECS, MIN_EDITS);
+    let checks = detect_check_loops(&store.work_steps()?, MIN_CHECK_ROUNDS);
     if format == Format::Json {
         let episodes: Vec<serde_json::Value> = episodes
             .iter()
@@ -1205,12 +1469,101 @@ fn stuck(format: Format, frozen: bool, db: &Path) -> Result<()> {
                 })
             })
             .collect();
-        return emit_json(&serde_json::json!({ "episodes": episodes }));
+        let checks: Vec<serde_json::Value> = checks
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "project": c.project,
+                    "session_id": c.session_id,
+                    "check": c.check,
+                    "rounds": c.rounds,
+                    "failures": c.failures,
+                    "resolved": c.resolved,
+                    "span_secs": c.span_secs(),
+                })
+            })
+            .collect();
+        return emit_json(&serde_json::json!({ "episodes": episodes, "checks": checks }));
     }
-    if episodes.is_empty() {
-        println!("no thrash episodes (>= {MIN_EDITS} rapid re-edits) — run analyze first");
+    if episodes.is_empty() && checks.is_empty() {
+        println!(
+            "no thrash episodes (>= {MIN_EDITS} rapid re-edits, or a check failing \
+             >= {MIN_CHECK_ROUNDS} rounds) — run analyze first"
+        );
         return Ok(());
     }
+    if !episodes.is_empty() {
+        stuck_files(&episodes, format, GAP_SECS, MIN_EDITS);
+    }
+    if !checks.is_empty() {
+        if !episodes.is_empty() {
+            println!();
+        }
+        stuck_checks(&checks, format);
+    }
+    Ok(())
+}
+
+/// A check still failing after this many fix rounds is where the user's
+/// "three rounds, then ask" rule says to stop (`docs/specs/events.md`).
+const MIN_CHECK_ROUNDS: u32 = 3;
+
+fn stuck_checks(checks: &[crate::core::thrash::CheckLoop], format: Format) {
+    preamble(
+        format,
+        "Checks that kept failing round after round in one session, with edits in\n\
+         between — Claude kept trying fixes instead of stopping to ask. Worth asking\n\
+         what it was missing (a failing test it could not read? a wrong assumption?).",
+    );
+    let rows: Vec<Vec<String>> = checks
+        .iter()
+        .take(20)
+        .map(|c| {
+            let span = c.span_secs();
+            vec![
+                c.project.clone(),
+                c.check.clone(),
+                c.rounds.to_string(),
+                c.failures.to_string(),
+                if c.resolved { "yes" } else { "no" }.to_string(),
+                format!("{}m{}s", span / 60, span % 60),
+            ]
+        })
+        .collect();
+    render(
+        &[
+            "project",
+            "check",
+            "rounds",
+            "failed runs",
+            "resolved",
+            "within",
+        ],
+        &[
+            Align::Left,
+            Align::Left,
+            Align::Right,
+            Align::Right,
+            Align::Left,
+            Align::Right,
+        ],
+        &rows,
+        format,
+    );
+    note(&format!(
+        "a round is a failing run after an edit, the first failure aside; >= {MIN_CHECK_ROUNDS} \
+         rounds in one session\nis where \"three rounds, then ask\" says to stop.\n\
+         The check is the runner + subcommand (a curated list — a heuristic). `--format json`\n\
+         carries the session id to investigate with."
+    ));
+}
+
+fn stuck_files(
+    episodes: &[crate::core::thrash::ThrashEpisode],
+    format: Format,
+    gap_secs: i64,
+    min_edits: u32,
+) {
     preamble(
         format,
         "Files Claude kept re-editing in rapid bursts — the signature of getting stuck\n\
@@ -1236,12 +1589,591 @@ fn stuck(format: Format, frozen: bool, db: &Path) -> Result<()> {
         format,
     );
     note(&format!(
-        "bursts of >= {MIN_EDITS} edits to one file within {}m by a single session —\n\
+        "bursts of >= {min_edits} edits to one file within {}m by a single session —\n\
          likely where Claude got stuck. `--format json` carries the session id and\n\
          full path to investigate with.",
-        GAP_SECS / 60
+        gap_secs / 60
+    ));
+}
+
+/// The unsandboxed retries a scope owns, as `(retries, after a sandbox
+/// denial)`. Routed like a friction category (`docs/specs/cli.md`): a strict
+/// majority project owns them all, and with no owner they are global.
+fn retries_in_scope(
+    retries: &[crate::core::thrash::UnsandboxedRetry],
+    filter: &ScopeFilter,
+) -> (i64, i64) {
+    let owner = retry_owner(retries);
+    let included = |project: &str| match filter {
+        ScopeFilter::All => true,
+        ScopeFilter::Global => owner.is_none(),
+        ScopeFilter::Project(None) => owner.as_deref() == Some(project),
+        ScopeFilter::Project(Some(slug)) => slug == project,
+    };
+    retries
+        .iter()
+        .filter(|retry| included(&retry.project))
+        .fold((0, 0), |(all, marked), retry| {
+            (all + 1, marked + i64::from(retry.after_sandbox_denial))
+        })
+}
+
+/// The project holding a strict majority of the unsandboxed retries, if any —
+/// the same ownership rule a friction category follows (`core::scope`).
+fn retry_owner(retries: &[crate::core::thrash::UnsandboxedRetry]) -> Option<String> {
+    const LABEL: &str = "unsandboxed-retry";
+    let mut per_project: std::collections::BTreeMap<&str, i64> = Default::default();
+    for retry in retries {
+        *per_project.entry(retry.project.as_str()).or_default() += 1;
+    }
+    let cells: Vec<(String, String, i64)> = per_project
+        .into_iter()
+        .map(|(project, n)| (project.to_string(), LABEL.to_string(), n))
+        .collect();
+    split_friction(&cells)
+        .per_project
+        .into_iter()
+        .next()
+        .map(|(project, _)| project)
+}
+
+/// What a block cost, when the trace is a block of a known call.
+fn block_cost(trace: &HookTrace, steps: &[Step]) -> Option<u32> {
+    if trace.outcome != HookOutcome::Blocked {
+        return None;
+    }
+    retry_calls(steps, trace.tool_use_id.as_deref()?, trace.epoch_ms)
+}
+
+/// Every catalogued hook row with its usage, and the traces no catalogued hook
+/// claimed (`core::hook::rollup`). Rows are the whole effective catalog's hook
+/// rows, unfiltered, so a project hook never loses its traces to orphans just
+/// because a report is scoped elsewhere.
+struct HookReport {
+    hooks: Vec<(crate::store::CatalogEntry, HookUsage)>,
+    orphans: Vec<Unattributed>,
+}
+
+fn hook_report(store: &Store) -> Result<HookReport> {
+    let mut triggers_by_scope: std::collections::HashMap<String, crate::core::hook::Triggers> =
+        std::collections::HashMap::new();
+    let mut entries = Vec::new();
+    let mut catalog = Vec::new();
+    for entry in store.effective_catalog()? {
+        if entry.kind != "hook" {
+            continue;
+        }
+        let Some(def) = HookDef::parse(&entry.id) else {
+            continue;
+        };
+        let project = (entry.scope == "project").then(|| entry.project.clone());
+        let key = project.clone().unwrap_or_default();
+        if !triggers_by_scope.contains_key(&key) {
+            let triggers = store.hook_triggers(project.as_deref())?;
+            triggers_by_scope.insert(key.clone(), triggers);
+        }
+        let triggers = trigger_count(&def, &triggers_by_scope[&key]);
+        catalog.push(CatalogHook {
+            def,
+            project,
+            triggers,
+        });
+        entries.push(entry);
+    }
+    let traces = store.hook_traces()?;
+    let refs: Vec<_> = traces.iter().collect();
+    let (usages, orphans) = rollup(&catalog, &refs);
+    Ok(HookReport {
+        hooks: entries.into_iter().zip(usages).collect(),
+        orphans,
+    })
+}
+
+/// The effective catalog with each hook row's uses set to its trigger count —
+/// measurable only once that count is known (`docs/specs/surfaces.md`).
+fn catalog_with_hook_uses(store: &Store) -> Result<Vec<crate::store::CatalogEntry>> {
+    let report = hook_report(store)?;
+    let mut catalog = store.effective_catalog()?;
+    for entry in catalog.iter_mut().filter(|e| e.kind == "hook") {
+        let usage = report.hooks.iter().find(|(hook, _)| {
+            hook.id == entry.id && hook.scope == entry.scope && hook.project == entry.project
+        });
+        let triggers = usage.and_then(|(_, usage)| usage.triggers);
+        entry.uses = triggers.map_or(0, |t| t as i64);
+        entry.measurable = triggers.is_some();
+    }
+    Ok(catalog)
+}
+
+/// A millisecond figure in the largest unit that keeps it readable.
+fn fmt_ms(ms: i64) -> String {
+    match ms {
+        ms if ms >= 60_000 => format!("{:.1}m", ms as f64 / 60_000.0),
+        ms if ms >= 1_000 => format!("{:.1}s", ms as f64 / 1_000.0),
+        ms => format!("{ms}ms"),
+    }
+}
+
+/// Per-hook cost and catch: uses (the triggers its matcher selected), blocks,
+/// its own errors, run time, injected context and what each block cost. The
+/// figures other than uses come from the traces Claude Code recorded, so they
+/// cover the runs that did something visible (`docs/specs/events.md`).
+fn hooks(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Result<()> {
+    let store = open_for_read(db, frozen)?;
+    let report = hook_report(&store)?;
+    let mut rows: Vec<_> = report
+        .hooks
+        .iter()
+        .filter(|(entry, _)| in_scope(filter, &entry.scope, &entry.project))
+        .collect();
+    // What the hook costs or catches first; then how much it is exercised.
+    rows.sort_by_key(|(entry, usage)| {
+        (
+            std::cmp::Reverse(usage.blocks),
+            std::cmp::Reverse(usage.context_tokens),
+            std::cmp::Reverse(usage.duration_total_ms),
+            std::cmp::Reverse(usage.triggers.unwrap_or(0)),
+            entry.id.clone(),
+        )
+    });
+    let orphans = if *filter == ScopeFilter::All {
+        report.orphans.as_slice()
+    } else {
+        &[]
+    };
+    let status = |event: &str, usage: &HookUsage| -> &'static str {
+        if usage.never_matched() {
+            "NEVER MATCHED"
+        } else if standing_context(event).is_some() && usage.context_injections > 0 {
+            "STANDING CONTEXT"
+        } else {
+            ""
+        }
+    };
+
+    if format == Format::Json {
+        let hooks: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(entry, usage)| {
+                let def = HookDef::parse(&entry.id);
+                serde_json::json!({
+                    "id": entry.id,
+                    "scope": entry.scope,
+                    "project": if entry.project.is_empty() { None } else { Some(&entry.project) },
+                    "event": def.as_ref().map(|d| &d.event),
+                    "matcher": def.as_ref().and_then(|d| d.matcher.as_ref()),
+                    "command": def.as_ref().map(|d| &d.command),
+                    "usage": usage,
+                    "block_rate": usage.block_rate(),
+                    "mean_retry_calls": usage.mean_retry_calls(),
+                    "status": def.as_ref().map_or("", |d| status(&d.event, usage)),
+                })
+            })
+            .collect();
+        let orphans: Vec<serde_json::Value> = orphans
+            .iter()
+            .map(|o| {
+                serde_json::json!({
+                    "trace": o.key,
+                    "ambiguous": o.ambiguous,
+                    "usage": o.usage,
+                })
+            })
+            .collect();
+        return emit_json(&serde_json::json!({ "hooks": hooks, "orphans": orphans }));
+    }
+    if rows.is_empty() && orphans.is_empty() {
+        println!("no hooks configured or traced — run `cclens analyze` first");
+        return Ok(());
+    }
+
+    preamble(
+        format,
+        "Every hook in your settings, with what it costs and what it catches. \"uses\" is\n\
+         how many calls (or prompts / sessions) its matcher selected — an estimate against\n\
+         today's config, \"?\" when its trigger cannot be counted. A hook that passes\n\
+         silently leaves no trace, so blocks, errors, time and context cover only the runs\n\
+         Claude Code recorded. NEVER MATCHED marks a hook that cannot have fired.",
+    );
+    let cells = |event: &str, usage: &HookUsage| -> Vec<String> {
+        let blocked = match (usage.blocks, usage.block_rate()) {
+            (0, _) => "-".to_string(),
+            (n, Some(rate)) if rate < 0.001 => format!("{n} (<0.1%)"),
+            (n, Some(rate)) => format!("{n} ({:.1}%)", rate * 100.0),
+            (n, None) => n.to_string(),
+        };
+        let time = match (usage.duration_p50_ms, usage.duration_p95_ms) {
+            (Some(p50), Some(p95)) => format!(
+                "{} (p50 {} / p95 {}, n={})",
+                fmt_ms(usage.duration_total_ms),
+                fmt_ms(p50),
+                fmt_ms(p95),
+                usage.measured_runs
+            ),
+            _ => "-".to_string(),
+        };
+        let context = match usage.mean_context_tokens() {
+            Some(mean) => {
+                let per = standing_context(event).unwrap_or("injection");
+                format!(
+                    "{} tok (~{mean}/{per}, {}x)",
+                    fmt_tokens(usage.context_tokens as i64),
+                    usage.context_injections
+                )
+            }
+            None => "-".to_string(),
+        };
+        let retries = match (
+            usage.mean_retry_calls(),
+            usage.blocks - usage.resolved_blocks,
+        ) {
+            (None, 0) => "-".to_string(),
+            (None, open) => format!("{open} unresolved"),
+            (Some(mean), 0) => format!("{mean:.1} calls"),
+            (Some(mean), open) => format!("{mean:.1} calls, {open} unresolved"),
+        };
+        let errors = match usage.errors {
+            0 => "-".to_string(),
+            n => n.to_string(),
+        };
+        vec![blocked, errors, time, context, retries]
+    };
+    let mut table: Vec<Vec<String>> = Vec::new();
+    for (entry, usage) in &rows {
+        let event = HookDef::parse(&entry.id)
+            .map(|d| d.event)
+            .unwrap_or_default();
+        let mut row = vec![
+            entry.id.clone(),
+            scope_cell(&entry.scope, &entry.project),
+            usage
+                .triggers
+                .map_or_else(|| "?".to_string(), |t| t.to_string()),
+        ];
+        row.extend(cells(&event, usage));
+        row.push(status(&event, usage).to_string());
+        table.push(row);
+    }
+    for orphan in orphans {
+        let event = orphan.key.split([':', ' ']).next().unwrap_or_default();
+        let mut row = vec![orphan.key.clone(), "-".to_string(), "-".to_string()];
+        row.extend(cells(event, &orphan.usage));
+        row.push(
+            if orphan.ambiguous {
+                "UNATTRIBUTED"
+            } else {
+                "ORPHANED"
+            }
+            .to_string(),
+        );
+        table.push(row);
+    }
+    render(
+        &[
+            "hook",
+            "scope",
+            "uses",
+            "blocked",
+            "errors",
+            "time",
+            "context",
+            "cost per block",
+            "status",
+        ],
+        &[
+            Align::Left,
+            Align::Left,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Left,
+            Align::Left,
+            Align::Left,
+            Align::Left,
+        ],
+        &table,
+        format,
+    );
+    note(
+        "cost per block: tool calls after a block until the same tool next succeeded —\n\
+         a heuristic for \"until the same intent passed\"; a block followed by a human\n\
+         turn or the session's end is unresolved. UNATTRIBUTED: Claude Code recorded no\n\
+         command, and several of your hooks could have left it. ORPHANED: traces of hooks\n\
+         not in your settings (a plugin, or a wrapper passing --settings).",
+    );
+    Ok(())
+}
+
+/// Before/after each config change: the friction rates in the sessions before
+/// vs after the surface last changed (`core::effect`). Declared targets get a
+/// verdict and, when they did not improve, a hook-candidate flag; undeclared
+/// surfaces show every category that occurred and are left to the reader.
+fn effect(kind: &str, window_days: i64, format: Format, frozen: bool, db: &Path) -> Result<()> {
+    const MAX_UNDECLARED_ROWS: usize = 5;
+    const MAX_CONFOUNDERS: usize = 5;
+    anyhow::ensure!(
+        window_days > 0,
+        "--window must be a positive number of days"
+    );
+    let store = open_for_read(db, frozen)?;
+    let changes = store.surface_changes()?;
+    let samples = store.session_samples()?;
+    let params = EffectParams {
+        window_secs: window_days * 86_400,
+        ..EffectParams::default()
+    };
+    let now = chrono::Utc::now().timestamp();
+    let mut effects: Vec<Effect> = changes
+        .iter()
+        .filter(|c| kind == "all" || c.kind == kind)
+        .map(|c| compare_effect(c, &changes, &samples, now, &params))
+        .filter(|e| !e.change.targets.is_empty() || !e.categories.is_empty())
+        .collect();
+    // Declared surfaces first — they carry verdicts — then the newest change.
+    effects.sort_by_key(|e| {
+        (
+            e.change.targets.is_empty(),
+            std::cmp::Reverse(e.change.changed_epoch),
+        )
+    });
+
+    if format == Format::Json {
+        let rows: Vec<serde_json::Value> = effects.iter().map(effect_json).collect();
+        return emit_json(&serde_json::json!({
+            "window_days": window_days,
+            "min_sessions": params.min_sessions,
+            "alpha": params.alpha,
+            "effects": rows,
+        }));
+    }
+    if effects.is_empty() {
+        println!(
+            "no {kind} change has friction around it to compare — run analyze, or declare \
+             `cclens-targets:` in a rule's frontmatter"
+        );
+        return Ok(());
+    }
+    preamble(
+        format,
+        "Did a config change reduce the failures it was written for? For each surface,\n\
+         the failure rates in the sessions that started before its last change vs the\n\
+         sessions after it, over equal windows. A rule that declares `cclens-targets:`\n\
+         gets a verdict on those categories; one that does not shows every category\n\
+         that occurred, for you to judge.",
+    );
+    let style = Style::stdout();
+    for e in &effects {
+        let date = |epoch: i64| local_time(epoch, "%Y-%m-%d %H:%M");
+        let day = |epoch: i64| local_time(epoch, "%m-%d");
+        let calls = |w: &crate::core::effect::Window| {
+            w.tool_calls
+                .map_or_else(|| "calls unknown".to_string(), |c| format!("{c} calls"))
+        };
+        // Two projects can each have their own `rule/x`; the scope tells the
+        // reader which copy a verdict belongs to.
+        let owner = match &e.change.scope {
+            Scope::Global => "global".to_string(),
+            Scope::Project(project) => format!("project {project}"),
+        };
+        println!(
+            "{} [{owner}]  changed {} ({}; introduced {})",
+            style.bold(&e.change.name()),
+            date(e.change.changed_epoch),
+            e.change.date_source.label(),
+            local_time(e.change.introduced_epoch, "%Y-%m-%d"),
+        );
+        println!(
+            "  before {}–{}: {} session(s), {}   after {}–{}: {} session(s), {}",
+            day(e.before.start),
+            day(e.before.end),
+            e.before.sessions,
+            calls(&e.before),
+            day(e.after.start),
+            day(e.after.end),
+            e.after.sessions,
+            calls(&e.after),
+        );
+        if e.change.targets.is_empty() {
+            println!(
+                "  {}",
+                style.dim("targets: undeclared — every category shown")
+            );
+        } else {
+            println!("  targets: {}", e.change.targets.join(", "));
+        }
+        if !e.change.always_on {
+            println!(
+                "  {}",
+                style.dim(
+                    "loads only on demand: sessions it never reached dilute the rate, \
+                     so no verdict here raises a flag"
+                )
+            );
+        }
+        if !e.unknown_targets.is_empty() {
+            println!(
+                "  {}",
+                style.warn(&format!(
+                    "unknown target categories (not compared): {}",
+                    e.unknown_targets.join(", ")
+                ))
+            );
+        }
+        if !e.concurrent.is_empty() {
+            println!(
+                "  {}",
+                style.warn(&format!(
+                    "also changed inside this span ({}, nearest first): {}{}",
+                    e.concurrent.len(),
+                    e.concurrent[..e.concurrent.len().min(MAX_CONFOUNDERS)].join(", "),
+                    if e.concurrent.len() > MAX_CONFOUNDERS {
+                        ", …"
+                    } else {
+                        ""
+                    }
+                ))
+            );
+        }
+        let shown = if e.change.targets.is_empty() {
+            MAX_UNDECLARED_ROWS
+        } else {
+            usize::MAX
+        };
+        let fmt_rate = |r: Option<f64>| r.map_or_else(|| "-".to_string(), |r| format!("{r:.2}"));
+        let rows: Vec<Vec<String>> = e
+            .categories
+            .iter()
+            .take(shown)
+            .map(|c| {
+                let verdict = if let Some(flag) = c.flag {
+                    style.warn(match flag {
+                        Flag::ReplaceWithHook => "no-improvement → replace the rule with a hook?",
+                        Flag::HookAlreadyBlocks => {
+                            "no-improvement → the hook blocks it; the rule doesn't prevent it"
+                        }
+                    })
+                } else if c.verdict == Verdict::Improved {
+                    style.good(c.verdict.label())
+                } else {
+                    c.verdict.label().to_string()
+                };
+                vec![
+                    c.category.clone(),
+                    format!("{} → {}", c.before, c.after),
+                    format!(
+                        "{} → {}",
+                        fmt_rate(c.before_per_100_calls),
+                        fmt_rate(c.after_per_100_calls)
+                    ),
+                    format!(
+                        "{} → {}",
+                        fmt_rate(c.before_per_session),
+                        fmt_rate(c.after_per_session)
+                    ),
+                    c.p_value
+                        .map_or_else(|| "-".to_string(), |p| format!("{p:.3}")),
+                    verdict,
+                ]
+            })
+            .collect();
+        println!();
+        render(
+            &[
+                "category",
+                "failures",
+                "per 100 calls",
+                "per session",
+                "p",
+                "verdict",
+            ],
+            &[
+                Align::Left,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Left,
+            ],
+            &rows,
+            format,
+        );
+        if e.categories.len() > shown {
+            println!(
+                "{}",
+                style.dim(&format!(
+                    "  … {} more categories (`--format json` has them all)",
+                    e.categories.len() - shown
+                ))
+            );
+        }
+        println!();
+    }
+    note(&format!(
+        "Sessions are assigned whole to the side they started on (config loads at\n\
+         session start). The verdict uses the per-call rate when every session has a\n\
+         call count, else per session; `p` is the one-sided exact chance of seeing this\n\
+         few failures after the change if the rate were unchanged. `too-few` means fewer\n\
+         than {} sessions on a side. Before/after is not causation: the model, the\n\
+         Claude Code version and the kind of work also change over time, and changes\n\
+         listed as \"also changed\" share whatever effect is seen.",
+        params.min_sessions
     ));
     Ok(())
+}
+
+fn effect_json(e: &Effect) -> serde_json::Value {
+    let window = |w: &crate::core::effect::Window| {
+        serde_json::json!({
+            "start_epoch": w.start,
+            "end_epoch": w.end,
+            "sessions": w.sessions,
+            "tool_calls": w.tool_calls,
+        })
+    };
+    let categories: Vec<serde_json::Value> = e
+        .categories
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "category": c.category,
+                "before": c.before,
+                "after": c.after,
+                "before_per_session": c.before_per_session,
+                "after_per_session": c.after_per_session,
+                "before_per_100_calls": c.before_per_100_calls,
+                "after_per_100_calls": c.after_per_100_calls,
+                "p_value": c.p_value,
+                "verdict": c.verdict.label(),
+                "declared": c.declared,
+                "flag": c.flag.map(Flag::label),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "kind": e.change.kind,
+        "id": e.change.id,
+        "scope": e.change.scope.label(),
+        "project": e.change.scope.project(),
+        "changed_epoch": e.change.changed_epoch,
+        "introduced_epoch": e.change.introduced_epoch,
+        "date_source": e.change.date_source.label(),
+        "targets": e.change.targets,
+        "always_on": e.change.always_on,
+        "unknown_targets": e.unknown_targets,
+        "concurrent_changes": e.concurrent,
+        "basis": e.basis.label(),
+        "before": window(&e.before),
+        "after": window(&e.after),
+        "categories": categories,
+    })
+}
+
+/// An epoch shown in the presentation zone (JST, as bucketing uses).
+fn local_time(epoch: i64, pattern: &str) -> String {
+    use chrono::TimeZone;
+    chrono::FixedOffset::east_opt(JST_OFFSET_SECS)
+        .and_then(|tz| tz.timestamp_opt(epoch, 0).single())
+        .map_or_else(|| epoch.to_string(), |t| t.format(pattern).to_string())
 }
 
 /// A dimmed footnote under a table — context, not data.
@@ -1312,6 +2244,8 @@ fn failures(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Re
             .collect(),
     };
     let total: i64 = counts.iter().map(|row| row.count).sum();
+    let (retries, retries_after_denial) =
+        retries_in_scope(&count_unsandboxed_retries(&store.sandboxed_runs()?), filter);
 
     if format == Format::Json {
         let failures: Vec<serde_json::Value> = counts
@@ -1326,10 +2260,30 @@ fn failures(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Re
                 })
             })
             .collect();
-        return emit_json(&serde_json::json!({ "total": total, "failures": failures }));
+        return emit_json(&serde_json::json!({
+            "total": total,
+            "failures": failures,
+            "unsandboxed_retries": {
+                "total": retries,
+                "after_sandbox_denial": retries_after_denial,
+            },
+        }));
     }
+    let print_retries = || {
+        if retries > 0 {
+            println!(
+                "\n{retries} Bash runs were retried with the sandbox disabled right after a \
+                 sandboxed failure;\n{retries_after_denial} of them followed a failure classified \
+                 as a sandbox refusal — those are what an\nallowlist entry in the sandbox settings \
+                 would remove (the rest may have failed for other reasons)."
+            );
+        }
+    };
     if total == 0 {
+        // A check's failure can be read from its output alone, so retries can
+        // exist in a scope that recorded no tool failure.
         println!("no tool failures found for this scope — run `cclens analyze` first?");
+        print_retries();
         return Ok(());
     }
 
@@ -1389,9 +2343,11 @@ fn failures(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Re
     };
     render(&headers, &aligns, &rows, format);
     note(&format!(
-        "{total} tool failures (denials from the transcript's own marker where present; \
-         everything else is a lexical heuristic)"
+        "{total} tool failures (denials from the transcript's own marker where present, \
+         sandbox-network from the\nsandbox's own report; everything else — sandbox-write \
+         included — is a lexical heuristic)"
     ));
+    print_retries();
     Ok(())
 }
 
@@ -1499,6 +2455,9 @@ fn overhead(format: Format, frozen: bool, db: &Path) -> Result<()> {
     let config = store.always_on_config_tokens()?;
     let residual = floor.map(|floor| (floor - config).max(0));
     let per_project = store.baseline_floor_per_project()?;
+    let decomposition = store.latest_decomposition()?;
+    let mcp_servers = store.measured_mcp_startup()?;
+    let tool_wedges = tool_load_wedges(&store.tool_load_stats()?, TOOL_LOAD_THRESHOLDS);
 
     if format == Format::Json {
         let per_project: Vec<serde_json::Value> = per_project
@@ -1516,6 +2475,9 @@ fn overhead(format: Format, frozen: bool, db: &Path) -> Result<()> {
             "config_tokens": config,
             "residual": residual,
             "per_project": per_project,
+            "decomposition": decomposition,
+            "mcp_servers": mcp_servers,
+            "tool_wedges": tool_wedges_json(&tool_wedges),
         }));
     }
     // No session start observed — say so rather than substituting a mid-session
@@ -1577,7 +2539,159 @@ fn overhead(format: Format, frozen: bool, db: &Path) -> Result<()> {
         "each floor is the leanest start across that project's sessions — a project with\n\
          few sessions may not have caught a fresh one, so compare like counts.",
     );
+    print_decomposition(decomposition.as_ref());
+    print_mcp_servers(&mcp_servers, format);
+    print_tool_wedges(&tool_wedges, format);
     Ok(())
+}
+
+/// The residual split into what the latest recorded request shape says it is
+/// made of, beside that session's observed start (`docs/specs/surfaces.md`).
+fn print_decomposition(decomposition: Option<&Decomposition>) {
+    let style = Style::stdout();
+    println!();
+    let Some(d) = decomposition else {
+        println!(
+            "{}",
+            style.dim(
+                "residual breakdown unavailable — no analyzed session recorded its request\n\
+                 shape (Claude Code releases before the shape records). It appears as newer\n\
+                 sessions are analyzed."
+            )
+        );
+        return;
+    };
+    println!(
+        "{}",
+        style.heading(&format!(
+            "Latest session start, broken down from its request shape ({}, {})",
+            d.started_at, d.project
+        ))
+    );
+    let components = [
+        ("system prompt", d.system_tokens),
+        ("built-in tools (eager schemas)", d.builtin_tool_tokens),
+        ("MCP tools (eager schemas)", d.mcp_tool_tokens),
+        ("deferred tool listing", d.deferred_listing_tokens),
+        ("MCP server instructions", d.mcp_instruction_tokens),
+        ("readable config", d.config_tokens),
+    ];
+    for (label, tokens) in components {
+        println!("  {label:<46} {tokens:>8} tokens");
+    }
+    if let Some(observed) = d.observed_ctx {
+        let measured: i64 = components.iter().map(|(_, tokens)| tokens).sum();
+        println!("  {:<46} {:>8} tokens", "observed start", observed);
+        println!(
+            "  {:<46} {:>8} tokens",
+            "remainder (opening prompt, reminders, estimate)",
+            observed - measured
+        );
+    }
+    println!(
+        "{}",
+        style.dim(
+            "  -> estimates (~4 chars/token), counted once per session; listings and\n\
+             \x20    instructions of servers that connect later are included."
+        )
+    );
+}
+
+/// Each MCP server's measured startup cost against how much it was used.
+fn print_mcp_servers(servers: &[McpServerCost], format: Format) {
+    if servers.is_empty() {
+        return;
+    }
+    println!();
+    println!(
+        "{}",
+        Style::stdout().heading("MCP servers: what each costs at startup vs how often it is used")
+    );
+    let rows: Vec<Vec<String>> = servers
+        .iter()
+        .map(|server| {
+            vec![
+                server.server.clone(),
+                server.startup_tokens.to_string(),
+                server.sessions.to_string(),
+                server.calls.to_string(),
+            ]
+        })
+        .collect();
+    render(
+        &["server", "startup_tokens", "sessions", "calls"],
+        &[Align::Left, Align::Right, Align::Right, Align::Right],
+        &rows,
+        format,
+    );
+    note(
+        "startup_tokens is the latest session's eager schemas + listing lines + instructions;\n\
+         a server with many sessions and few calls is paid for far more than it is used.",
+    );
+}
+
+fn tool_wedge_evidence(wedge: &ToolLoadWedge) -> (String, &'static str) {
+    let stat = &wedge.stat;
+    match wedge.kind {
+        ToolLoadWedgeKind::DeferCandidate => (
+            format!(
+                "eager in {} sessions, called in {} (~{} tok/session)",
+                stat.eager_sessions, stat.eager_sessions_called, stat.eager_tokens
+            ),
+            "defer it: its schema is then paid only when a tool search loads it",
+        ),
+        ToolLoadWedgeKind::EagerCandidate => (
+            format!(
+                "deferred in {} sessions, loaded in {}",
+                stat.deferred_sessions, stat.deferred_sessions_loaded
+            ),
+            "load it eagerly: a tool-search turn is paid in nearly every session",
+        ),
+    }
+}
+
+fn tool_wedges_json(wedges: &[ToolLoadWedge]) -> Vec<serde_json::Value> {
+    wedges
+        .iter()
+        .map(|wedge| {
+            let (_, suggestion) = tool_wedge_evidence(wedge);
+            serde_json::json!({
+                "wedge": wedge.kind.label(),
+                "tool": wedge.stat,
+                "suggestion": suggestion,
+            })
+        })
+        .collect()
+}
+
+/// Tools whose loading mode fights their use (`core::tool_load`).
+fn print_tool_wedges(wedges: &[ToolLoadWedge], format: Format) {
+    if wedges.is_empty() {
+        return;
+    }
+    println!();
+    println!(
+        "{}",
+        Style::stdout().heading("Tools loaded the wrong way for how they are used")
+    );
+    let rows: Vec<Vec<String>> = wedges
+        .iter()
+        .map(|wedge| {
+            let (evidence, suggestion) = tool_wedge_evidence(wedge);
+            vec![
+                wedge.kind.label().to_string(),
+                wedge.stat.name.clone(),
+                evidence,
+                suggestion.to_string(),
+            ]
+        })
+        .collect();
+    render(
+        &["problem", "tool", "evidence", "suggestion"],
+        &[Align::Left, Align::Left, Align::Left, Align::Left],
+        &rows,
+        format,
+    );
 }
 
 /// Static-token threshold above which an always-on or rarely-used surface counts
@@ -1592,6 +2706,70 @@ struct AnalyzeStats {
     spans_total: usize,
     surface_count: usize,
     denials: usize,
+    invalid_utf8: InvalidUtf8,
+}
+
+/// Transcript lines that held invalid UTF-8 and were decoded lossily, and the
+/// files they were in — reported so a repair never passes silently.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct InvalidUtf8 {
+    lines: usize,
+    files: usize,
+}
+
+impl InvalidUtf8 {
+    fn add(&mut self, decoded: &DecodedTranscript) {
+        if decoded.invalid_lines > 0 {
+            self.lines += decoded.invalid_lines;
+            self.files += 1;
+        }
+    }
+
+    /// The `, N invalid UTF-8 line(s) …` clause, empty when nothing needed
+    /// repair so a clean run reads as before.
+    fn clause(self) -> String {
+        match self {
+            InvalidUtf8 { lines: 0, .. } => String::new(),
+            InvalidUtf8 { lines, files } => {
+                format!(", {lines} invalid UTF-8 line(s) in {files} file(s) decoded lossily")
+            }
+        }
+    }
+}
+
+/// Read a transcript without failing on invalid UTF-8 (`decode_transcript`);
+/// only an I/O error is an error.
+fn read_transcript(path: &Path) -> std::io::Result<DecodedTranscript> {
+    fs::read(path).map(|bytes| decode_transcript(&bytes))
+}
+
+/// The line a report prints after refreshing the store itself. It carries the
+/// repair clause too: the repaired file is fingerprinted, so a later `analyze`
+/// would skip it and never mention the repair.
+fn refresh_line(stats: &AnalyzeStats) -> String {
+    format!(
+        "store: refreshed just now ({} transcript(s) re-analyzed, {} unchanged{})",
+        stats.sessions,
+        stats.skipped,
+        stats.invalid_utf8.clause()
+    )
+}
+
+/// The `analyze` text summary.
+fn analyze_summary(stats: &AnalyzeStats, sub_tokens: i64, sub_agents: i64, db: &Path) -> String {
+    let repaired = stats.invalid_utf8.clause();
+    format!(
+        "analyzed {} session(s) ({} unchanged), {} skill invocation(s), \
+         {} surface(s) catalogued, \
+         {sub_tokens} subagent tokens across {sub_agents} subagent(s), \
+         {} permission denial(s){repaired} -> {}",
+        stats.sessions,
+        stats.skipped,
+        stats.spans_total,
+        stats.surface_count,
+        stats.denials,
+        db.display()
+    )
 }
 
 fn analyze(projects: Option<PathBuf>, format: Format, db: &Path) -> Result<()> {
@@ -1607,21 +2785,12 @@ fn analyze(projects: Option<PathBuf>, format: Format, db: &Path) -> Result<()> {
             "subagent_tokens": sub_tokens,
             "subagents": sub_agents,
             "permission_denials": stats.denials,
+            "invalid_utf8_lines": stats.invalid_utf8.lines,
+            "invalid_utf8_files": stats.invalid_utf8.files,
             "db": db.display().to_string(),
         }));
     }
-    println!(
-        "analyzed {} session(s) ({} unchanged), {} skill invocation(s), \
-         {} surface(s) catalogued, \
-         {sub_tokens} subagent tokens across {sub_agents} subagent(s), \
-         {} permission denial(s) -> {}",
-        stats.sessions,
-        stats.skipped,
-        stats.spans_total,
-        stats.surface_count,
-        stats.denials,
-        db.display()
-    );
+    println!("{}", analyze_summary(&stats, sub_tokens, sub_agents, db));
     Ok(())
 }
 
@@ -1638,6 +2807,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     let mut skipped = 0;
     let mut spans_total = 0;
     let mut denials = 0;
+    let mut invalid_utf8 = InvalidUtf8::default();
     for transcript in main_transcripts(&projects)? {
         let path_str = transcript.display().to_string();
         // Incremental skip: an unchanged (mtime, size) was already ingested.
@@ -1652,13 +2822,16 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
             skipped += 1;
             continue;
         }
-        let text = fs::read_to_string(&transcript)
+        let decoded = read_transcript(&transcript)
             .with_context(|| format!("read {}", transcript.display()))?;
+        invalid_utf8.add(&decoded);
+        let byte_len = decoded.byte_len;
+        let text = decoded.text;
         denials += count_permission_denials(&text);
         let records = parse_session(&text);
         let mut spans = extract_spans(&records, DEFAULT_IDLE_GAP_MS);
         let usage = extract_usage_events(&records);
-        let runs = subagent_runs(&transcript);
+        let (runs, subagent_hooks) = subagent_runs(&transcript, &mut invalid_utf8);
         attribute_subagents(&mut spans, &runs);
         let sub_tokens: i64 = runs.iter().map(|run| run.out_tokens as i64).sum();
         let root = session_cwd(&text).map(|cwd| normalize_root(&cwd));
@@ -1670,6 +2843,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
             session_start(&records),
         );
         store.ingest_session(&meta, &spans, &usage)?;
+        store.set_session_tool_calls(&meta.id, count_tool_calls(&text))?;
         store.ingest_subagent_runs(&meta.id, &meta.source_path, &runs)?;
         let prompts: Vec<(usize, i64, &str)> = extract_prompt_pointers(&text)
             .into_iter()
@@ -1693,15 +2867,81 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
         store.ingest_tool_errors(&meta.id, &meta.source_path, &error_rows)?;
         // `work` owns the strings; the rows borrow them.
         let work = extract_work_events(&text);
-        let work_rows: Vec<(i64, &str, &str, Option<&str>)> = work
+        let checks: Vec<Option<String>> = work
             .iter()
-            .map(|e| (e.epoch_ms, e.kind, e.id.as_str(), e.path.as_deref()))
+            .map(|e| e.bash.as_ref().and_then(|run| check_key(&run.command)))
+            .collect();
+        let work_rows: Vec<WorkRow> = work
+            .iter()
+            .zip(&checks)
+            .map(|(e, check)| match &e.bash {
+                Some(run) => {
+                    let row = WorkRow::bash(
+                        e.epoch_ms,
+                        &e.id,
+                        run.outcome.map(BashOutcome::label),
+                        run.unsandboxed,
+                    );
+                    match check {
+                        Some(key) => row.checked(
+                            key,
+                            check_outcome(&run.command, run.outcome, &run.output)
+                                .map(BashOutcome::label),
+                        ),
+                        None => row,
+                    }
+                }
+                None => WorkRow::file_edit(e.epoch_ms, &e.id, e.path.as_deref()),
+            })
             .collect();
         store.ingest_work_events(&meta.id, &meta.source_path, &work_rows)?;
+        // The main thread and every subagent: hooks fire in both. A block's cost
+        // is measured within the transcript it happened in.
+        let activities: Vec<HookActivity> = std::iter::once(extract_hook_activity(&text))
+            .chain(subagent_hooks)
+            .collect();
+        let hook_rows: Vec<(HookTrace, Option<u32>)> = activities
+            .iter()
+            .flat_map(|activity| {
+                activity
+                    .traces
+                    .iter()
+                    .map(|trace| (trace.clone(), block_cost(trace, &activity.steps)))
+            })
+            .collect();
+        let calls: Vec<(i64, &str, CallResult)> = activities
+            .iter()
+            .flat_map(|activity| &activity.steps)
+            .filter_map(|step| match step {
+                Step::Call {
+                    epoch_ms,
+                    tool,
+                    result,
+                    ..
+                } => Some((*epoch_ms, tool.as_str(), *result)),
+                Step::HumanTurn => None,
+            })
+            .collect();
+        store.ingest_hook_activity(&meta.id, &meta.source_path, &hook_rows, &calls)?;
+        store.ingest_context_loads(
+            &meta.id,
+            &meta.source_path,
+            &session_context_loads(&transcript, &text),
+        )?;
+        store.ingest_tool_context(&meta.id, &meta.source_path, &extract_tool_context(&text))?;
+        let prompt_cache = extract_prompt_cache(&text);
+        store.ingest_prompt_cache(
+            &meta.id,
+            &meta.source_path,
+            &observe_cache(&prompt_cache.trace, DEFAULT_MIN_REUSE),
+            prompt_cache.reported_cost_usd,
+        )?;
         if let Some((mtime, _)) = fingerprint {
             // Record the size actually consumed, so a tail appended after the
             // read shows a mismatch next run instead of being skipped forever.
-            store.record_ingested_file(&path_str, mtime, text.len() as i64)?;
+            // The raw byte count, not the text's: a lossy repair changes the
+            // length, and the mismatch would re-ingest the file on every run.
+            store.record_ingested_file(&path_str, mtime, byte_len as i64)?;
         }
         sessions += 1;
         spans_total += spans.len();
@@ -1717,11 +2957,13 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
                 Path::new(&root),
                 &project,
                 home_dir().map(Path::new),
+                Some(&config_dir),
             ));
         }
     }
     let surface_count = surfaces.len();
     store.replace_surfaces(&surfaces)?;
+    store.replace_surface_changes(&config_changes(&surfaces))?;
 
     store.record_analyzer_version()?;
     store.set_meta("analyzed_at", &chrono::Utc::now().to_rfc3339())?;
@@ -1734,6 +2976,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
         spans_total,
         surface_count,
         denials,
+        invalid_utf8,
     })
 }
 
@@ -1754,13 +2997,7 @@ fn open_for_read(db: &Path, frozen: bool) -> Result<Store> {
             false => None,
         };
         let stats = run_analyze(projects, db)?;
-        eprintln!(
-            "{}",
-            Style::stderr().dim(&format!(
-                "store: refreshed just now ({} transcript(s) re-analyzed, {} unchanged)",
-                stats.sessions, stats.skipped
-            ))
-        );
+        eprintln!("{}", Style::stderr().dim(&refresh_line(&stats)));
         return Store::open(db).context("open store");
     }
 
@@ -1885,23 +3122,35 @@ fn normalize_root(cwd: &str) -> String {
 /// main-thread spawn its tree started at. A run whose sidecar is missing keeps
 /// an unknown agent type and only the turn-level join key — it still counts,
 /// with the gap visible, rather than being guessed at or dropped.
-fn subagent_runs(transcript: &Path) -> Vec<SubagentRun> {
+///
+/// Each run's hook activity comes back beside the runs: hooks fire inside
+/// subagents too, so their calls are triggers and their traces are uses of the
+/// same configured hooks (`docs/specs/surfaces.md`). A run transcript holding
+/// invalid UTF-8 is decoded lossily and counted into `invalid_utf8`.
+fn subagent_runs(
+    transcript: &Path,
+    invalid_utf8: &mut InvalidUtf8,
+) -> (Vec<SubagentRun>, Vec<HookActivity>) {
     let Ok(entries) = fs::read_dir(subagents_dir(transcript)) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut runs = Vec::new();
+    let mut hooks = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "jsonl") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(decoded) = read_transcript(&path) else {
             continue;
         };
+        invalid_utf8.add(&decoded);
+        let text = decoded.text;
         let sidecar = fs::read_to_string(subagent_sidecar_path(&path))
             .ok()
             .and_then(|json| parse_subagent_sidecar(&json))
             .unwrap_or_default();
+        hooks.push(extract_hook_activity(&text));
         let records = parse_session(&text);
         runs.push(SubagentRun {
             agent: sidecar.agent_type,
@@ -1913,9 +3162,11 @@ fn subagent_runs(transcript: &Path) -> Vec<SubagentRun> {
             tool_use_id: sidecar.tool_use_id,
             parent_agent_id: sidecar.parent_agent_id,
             spawn_depth: sidecar.spawn_depth.unwrap_or(1),
-            model: sidecar.model,
+            model: run_model(&records),
+            requested_model: sidecar.requested_model,
             prompt_id: subagent_prompt_id(&text),
             out_tokens: output_tokens(&records),
+            prompt_tokens: prompt_tokens(&text),
             started_epoch_ms: records.first().map(|r| r.timestamp_ms).unwrap_or_default(),
             root_tool_use_id: None,
         });
@@ -1928,7 +3179,85 @@ fn subagent_runs(transcript: &Path) -> Vec<SubagentRun> {
             .then_with(|| a.agent_id.cmp(&b.agent_id))
     });
     link_runs(&mut runs);
-    runs
+    (runs, hooks)
+}
+
+/// Fold a file loaded inside a worktree checkout onto the same file in the
+/// parent checkout, as `normalize_root` folds the session itself: the session
+/// is the parent project's, its catalog is scanned at the parent's root, and a
+/// worktree's copy of a rule is that rule. Left unfolded, every load of it
+/// would miss the catalog while the session still counted as observed, and the
+/// rule would read as never firing. A path outside the worktree, or a cwd in
+/// no worktree, is returned as is.
+fn fold_worktree_path(path: &str, cwd: &str) -> String {
+    let root = normalize_root(cwd);
+    if root == cwd || root.is_empty() {
+        return path.to_string();
+    }
+    // The checkout is the root plus two whole segments: `.wt` and the
+    // worktree's own name. Cut at segment boundaries — a substring search for
+    // the name would match inside `.wt` itself for a worktree named `wt`.
+    let after_root = &cwd[root.len()..];
+    let mut end = 0;
+    for _ in 0..2 {
+        let rest = &after_root[end..];
+        let start = rest.len() - rest.trim_start_matches(['/', '\\']).len();
+        let len = rest[start..]
+            .find(['/', '\\'])
+            .unwrap_or(rest.len() - start);
+        if len == 0 {
+            return path.to_string();
+        }
+        end += start + len;
+    }
+    let checkout = &cwd[..root.len() + end];
+    match path.strip_prefix(checkout) {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{root}{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+/// Every config-file load of a session: its own transcript's, plus every
+/// subagent transcript's — a rule can fire only inside a subagent, and that is
+/// still this session's work (`docs/specs/events.md`). A load inside a
+/// worktree is folded onto the parent checkout (`fold_worktree_path`), then
+/// canonicalized like the catalog's, so the join holds even if a
+/// transcript recorded a linked path; a file that no longer exists keeps the
+/// path as recorded.
+fn session_context_loads(transcript: &Path, text: &str) -> Vec<ContextLoad> {
+    let mut loads = own_context_loads(text);
+    if let Ok(entries) = fs::read_dir(subagents_dir(transcript)) {
+        let mut runs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .collect();
+        runs.sort();
+        for run in runs {
+            // Already counted by `subagent_runs`; only the text is needed here.
+            if let Ok(run) = read_transcript(&run) {
+                loads.extend(own_context_loads(&run.text));
+            }
+        }
+    }
+    for load in &mut loads {
+        if let Some(resolved) = canonical_path(&load.path) {
+            load.path = resolved;
+        }
+    }
+    loads
+}
+
+/// One transcript's loads, folded against that transcript's own cwd: a
+/// subagent can run in a worktree of its own, apart from its parent's.
+fn own_context_loads(text: &str) -> Vec<ContextLoad> {
+    let mut loads = extract_context_loads(text);
+    if let Some(cwd) = session_cwd(text) {
+        for load in &mut loads {
+            load.path = fold_worktree_path(&load.path, &cwd);
+        }
+    }
+    loads
 }
 
 fn usage(by: Option<&str>, format: Format, frozen: bool, db: &Path) -> Result<()> {
@@ -1960,6 +3289,13 @@ fn usage(by: Option<&str>, format: Format, frozen: bool, db: &Path) -> Result<()
     // beside a nonzero total needs the reason as much as a human does, and it
     // goes to stderr precisely so it can be given to both.
     warn_missing_agent_split(&agent_split);
+    // Which tier the subagent tokens were spent on, and who picked it: the
+    // per-agent split says whose cost it is, these say what a model choice
+    // would change (`docs/specs/events.md` "Model choice at spawn").
+    let agent_models = store.subagent_by_agent_model()?;
+    let spawns = store.spawn_models()?;
+    let spawn_models = model_choice_by_agent(&spawns);
+    let main_models = caller_models(&spawns);
     if format == Format::Json {
         return emit_json(&serde_json::json!({
             "tokens": {
@@ -1969,13 +3305,17 @@ fn usage(by: Option<&str>, format: Format, frozen: bool, db: &Path) -> Result<()
             },
             "agent_split": agent_split,
             "agents": agents,
+            "agent_models": agent_models,
+            "spawn_models": spawn_models,
+            "main_models": main_models,
             "skills": skills,
         }));
     }
     // A subagent total with neither table behind it is not "nothing happened" —
     // it is a store whose per-agent split has not been extracted yet, and saying
     // "no usage" there would be false.
-    if skills.is_empty() && agents.is_empty() && sub_tokens == 0 {
+    // Spawns count too: a spawn whose run was pruned still says who chose its model.
+    if skills.is_empty() && agents.is_empty() && sub_tokens == 0 && spawn_models.is_empty() {
         println!("no skill usage found — run `cclens analyze` first");
         return Ok(());
     }
@@ -2018,6 +3358,7 @@ fn usage(by: Option<&str>, format: Format, frozen: bool, db: &Path) -> Result<()
         );
         println!();
     }
+    print_model_mix(&agent_models, &spawn_models, &main_models, format);
 
     if skills.is_empty() {
         return Ok(());
@@ -2047,6 +3388,103 @@ fn usage(by: Option<&str>, format: Format, frozen: bool, db: &Path) -> Result<()
         format,
     );
     Ok(())
+}
+
+/// The subagent model tables of `usage`: what each agent type ran on, then who
+/// chose that model at spawn, read against the main loop's own models.
+fn print_model_mix(
+    agent_models: &[AgentModelCost],
+    spawn_models: &[AgentModelChoice],
+    main_models: &[(String, i64)],
+    format: Format,
+) {
+    let unknown = |value: &Option<String>| value.clone().unwrap_or_else(|| "(unknown)".to_string());
+    if !main_models.is_empty() {
+        println!(
+            "main loop models (per subagent spawn): {}",
+            tally_list(main_models)
+        );
+        println!();
+    }
+    if !agent_models.is_empty() {
+        let rows: Vec<Vec<String>> = agent_models
+            .iter()
+            .map(|row| {
+                vec![
+                    unknown(&row.agent),
+                    unknown(&row.model),
+                    row.runs.to_string(),
+                    row.out_tokens.to_string(),
+                    row.prompt_tokens
+                        .map_or_else(|| "-".to_string(), |tokens| tokens.to_string()),
+                ]
+            })
+            .collect();
+        render(
+            &["agent", "ran on", "runs", "out tokens", "prompt tokens"],
+            &[
+                Align::Left,
+                Align::Left,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+            ],
+            &rows,
+            format,
+        );
+        println!();
+    }
+    if !spawn_models.is_empty() {
+        let rows: Vec<Vec<String>> = spawn_models
+            .iter()
+            .map(|row| {
+                vec![
+                    row.agent.clone(),
+                    row.spawns.to_string(),
+                    row.explicit.to_string(),
+                    row.inherited.to_string(),
+                    row.agent_default.to_string(),
+                    row.unknown.to_string(),
+                    tally_list(&row.requested),
+                ]
+            })
+            .collect();
+        render(
+            &[
+                "agent",
+                "spawns",
+                ModelChoice::Explicit.label(),
+                ModelChoice::Inherited.label(),
+                ModelChoice::AgentDefault.label(),
+                ModelChoice::Unknown.label(),
+                "requested",
+            ],
+            &[
+                Align::Left,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Right,
+                Align::Left,
+            ],
+            &rows,
+            format,
+        );
+        println!();
+    }
+}
+
+/// `name ×count` pairs, comma-separated; `-` for none.
+fn tally_list(counts: &[(String, i64)]) -> String {
+    if counts.is_empty() {
+        return "-".to_string();
+    }
+    counts
+        .iter()
+        .map(|(name, count)| format!("{name} ×{count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Skill usage rolled up per time bucket (JST). A long span is assigned whole to
@@ -2128,6 +3566,10 @@ fn read_global_surfaces() -> Result<Vec<Surface>> {
         &config_dir.join("mcp.json"),
         &scope,
     ));
+    surfaces.extend(read_hook_surfaces(
+        &[config_dir.join("settings.json")],
+        &scope,
+    ));
     surfaces.extend(read_claude_md_surfaces(
         &[(&config_dir.join("CLAUDE.md"), "global")],
         &scope,
@@ -2141,8 +3583,7 @@ fn read_global_surfaces() -> Result<Vec<Surface>> {
 /// flagged. Usage with no matching surface is shown as orphaned.
 fn inventory(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Result<()> {
     let store = open_for_read(db, frozen)?;
-    let catalog: Vec<_> = store
-        .effective_catalog()?
+    let catalog: Vec<_> = catalog_with_hook_uses(&store)?
         .into_iter()
         .filter(|e| in_scope(filter, &e.scope, &e.project))
         .collect();
@@ -2156,7 +3597,7 @@ fn inventory(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> R
         let mut items: Vec<serde_json::Value> = catalog
             .iter()
             .map(|entry| {
-                let measurable = is_usage_measurable(&entry.kind);
+                let measurable = entry.measurable;
                 serde_json::json!({
                     "kind": entry.kind,
                     "id": entry.id,
@@ -2192,18 +3633,20 @@ fn inventory(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> R
 
     preamble(
         format,
-        "Everything installed in your config — skills, rules, agents, MCP servers,\n\
+        "Everything installed in your config — skills, rules, agents, hooks, MCP servers,\n\
          CLAUDE.md — with where it is installed (scope) and whether it was ever used.\n\
          \"start tok\" is what every session pays for having it installed; \"static tok\"\n\
          is the whole definition, which for a skill or agent is paid only on invocation.\n\
-         UNUSED marks delete candidates; rules and CLAUDE.md are catalog-only because\n\
-         using them leaves no trace in transcripts.",
+         UNUSED marks delete candidates. A load is not a use, so rules and CLAUDE.md show\n\
+         no uses here — `cclens rules` shows how often each one was loaded. A hook's\n\
+         uses are the calls its matcher selected (see `cclens hooks`).",
     );
     let mut rows: Vec<Vec<String>> = Vec::new();
     for entry in &catalog {
-        let measurable = is_usage_measurable(&entry.kind);
-        // "unused" is only meaningful for usage-measurable kinds; catalog-only
-        // kinds (rules, hooks, CLAUDE.md) emit no events, so 0 means nothing.
+        let measurable = entry.measurable;
+        // "unused" is only meaningful for a measurable row: catalog-only kinds
+        // (rules, CLAUDE.md) emit no events, and a hook whose trigger cannot be
+        // counted has no uses figure, so 0 means nothing for either.
         let (uses_cell, status) = if measurable {
             (
                 entry.uses.to_string(),
@@ -2299,8 +3742,7 @@ fn scope_cell(scope: &str, project: &str) -> String {
 /// and how to optimize" view, honest about which removals save context.
 fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Result<()> {
     let store = open_for_read(db, frozen)?;
-    let catalog: Vec<_> = store
-        .effective_catalog()?
+    let catalog: Vec<_> = catalog_with_hook_uses(&store)?
         .into_iter()
         .filter(|e| in_scope(filter, &e.scope, &e.project))
         .collect();
@@ -2312,6 +3754,7 @@ fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
         scope: &'a str,
         project: &'a str,
         uses: i64,
+        measurable: bool,
         savings: StartupSavings,
         /// What every session pays for having it installed.
         startup_tokens: Option<u64>,
@@ -2321,7 +3764,7 @@ fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
 
     let mut found: Vec<Row> = Vec::new();
     for entry in &catalog {
-        let measurable = is_usage_measurable(&entry.kind);
+        let measurable = entry.measurable;
         let load_mode = LoadMode::from_label(&entry.load_mode).unwrap_or(LoadMode::OnDemand);
         let static_tokens = entry.static_tokens.map(|tokens| tokens as u64);
         let startup_tokens = entry.startup_tokens.map(|tokens| tokens as u64);
@@ -2339,12 +3782,50 @@ fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
                 scope: &entry.scope,
                 project: &entry.project,
                 uses: entry.uses,
+                measurable,
                 savings: startup_savings(load_mode, startup_tokens),
                 startup_tokens,
                 on_demand_tokens: on_demand_tokens(load_mode, static_tokens),
             });
         }
     }
+
+    // Rule loads raise their own wedges; a load is not a use, so the row's
+    // evidence is its load history rather than a `uses` count.
+    let rule_stats = store.rule_load_stats()?;
+    let mut load_evidence: std::collections::HashMap<(&str, &str, &str, &str), String> =
+        std::collections::HashMap::new();
+    for stat in rule_stats
+        .iter()
+        .filter(|s| in_scope(filter, &s.scope, &s.project))
+    {
+        let load_mode = LoadMode::from_label(&stat.load_mode).unwrap_or(LoadMode::OnDemand);
+        let verdict = load_verdict(load_mode, stat.history(), LoadTuning::default());
+        let Some(wedge) = load_wedge(verdict) else {
+            continue;
+        };
+        load_evidence.insert(
+            (&stat.kind, &stat.id, &stat.scope, &stat.project),
+            format!("{}/{} sess", stat.sessions, stat.observed_sessions),
+        );
+        found.push(Row {
+            wedge,
+            kind: &stat.kind,
+            id: &stat.id,
+            scope: &stat.scope,
+            project: &stat.project,
+            uses: stat.loads as i64,
+            measurable: false,
+            savings: startup_savings(load_mode, Some(0)),
+            startup_tokens: Some(0),
+            on_demand_tokens: on_demand_tokens(load_mode, stat.static_tokens),
+        });
+    }
+    let evidence = |row: &Row| {
+        load_evidence
+            .get(&(row.kind, row.id, row.scope, row.project))
+            .cloned()
+    };
 
     // Rank by real startup savings: measured tokens (desc), then unmeasured MCP
     // schemas, then declutter-only.
@@ -2369,8 +3850,9 @@ fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
                     "savings_tokens": savings_tokens,
                     "startup_tokens": row.startup_tokens,
                     "on_demand_tokens": row.on_demand_tokens,
-                    "uses": if is_usage_measurable(row.kind) { Some(row.uses) } else { None },
-                    "suggestion": savings_suggestion(row.wedge, row.savings, row.on_demand_tokens),
+                    "uses": if row.measurable { Some(row.uses) } else { None },
+                    "load_evidence": evidence(row),
+                    "suggestion": waste_suggestion(row.kind, row.wedge, row.savings, row.on_demand_tokens),
                 })
             })
             .collect();
@@ -2390,10 +3872,10 @@ fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
     let rows: Vec<Vec<String>> = found
         .iter()
         .map(|row| {
-            let uses_cell = if is_usage_measurable(row.kind) {
+            let uses_cell = if row.measurable {
                 row.uses.to_string()
             } else {
-                "-".to_string()
+                evidence(row).unwrap_or_else(|| "-".to_string())
             };
             vec![
                 row.wedge.label().to_string(),
@@ -2401,7 +3883,7 @@ fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
                 scope_cell(row.scope, row.project),
                 savings_cell(row.savings, row.startup_tokens),
                 uses_cell,
-                savings_suggestion(row.wedge, row.savings, row.on_demand_tokens),
+                waste_suggestion(row.kind, row.wedge, row.savings, row.on_demand_tokens),
             ]
         })
         .collect();
@@ -2428,6 +3910,143 @@ fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
     Ok(())
 }
 
+/// Every catalogued rule and `CLAUDE.md` with its load history and the verdict
+/// on its `paths:` condition (`docs/specs/surfaces.md` "Rule loads"). The
+/// observed-session count rides on every row because it is the gate: below the
+/// minimum a rule is unmeasured, never "never loaded".
+fn rules(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Result<()> {
+    let store = open_for_read(db, frozen)?;
+    let tuning = LoadTuning::default();
+    let mut rows: Vec<_> = store
+        .rule_load_stats()?
+        .into_iter()
+        .filter(|s| in_scope(filter, &s.scope, &s.project))
+        .map(|stat| {
+            let load_mode = LoadMode::from_label(&stat.load_mode).unwrap_or(LoadMode::OnDemand);
+            let verdict = load_verdict(load_mode, stat.history(), tuning);
+            (stat, verdict)
+        })
+        .collect();
+    // Only a conditional rule can be flagged, so those lead; within a verdict
+    // the costliest history first.
+    rows.sort_by_key(|(stat, verdict)| {
+        (
+            verdict_rank(*verdict),
+            std::cmp::Reverse(tokens_paid(stat.static_tokens, stat.loads).unwrap_or(0)),
+            stat.id.clone(),
+        )
+    });
+
+    if format == Format::Json {
+        let items: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(stat, verdict)| {
+                serde_json::json!({
+                    "kind": stat.kind,
+                    "id": stat.id,
+                    "scope": stat.scope,
+                    "project": if stat.project.is_empty() { None } else { Some(&stat.project) },
+                    "load_mode": stat.load_mode,
+                    "static_tokens": stat.static_tokens,
+                    "loads": stat.loads,
+                    "sessions": stat.sessions,
+                    "observed_sessions": stat.observed_sessions,
+                    "tokens_paid": tokens_paid(stat.static_tokens, stat.loads),
+                    "last_loaded_epoch": stat.last_loaded_epoch,
+                    "verdict": verdict.label(),
+                })
+            })
+            .collect();
+        return emit_json(&serde_json::json!({
+            "min_observed_sessions": tuning.min_observed_sessions,
+            "always_on_share": tuning.always_on_share,
+            "rules": items,
+        }));
+    }
+    if rows.is_empty() {
+        println!("no rules catalogued — run `cclens analyze` first");
+        return Ok(());
+    }
+
+    preamble(
+        format,
+        &format!(
+            "How often each rule and CLAUDE.md actually entered the context. \"sessions\" is\n\
+             observed sessions it loaded in / observed sessions — those new enough to record\n\
+             loads (Claude Code 2.1.30x+); older transcripts count for nothing, not zero.\n\
+             A path-conditional rule is NEVER LOADED with 0 loads over {min}+ observed\n\
+             sessions, ALWAYS LOADED in {share:.0}%+ of them; with fewer than {min} it is\n\
+             unmeasured. \"tok paid\" is the file's weight times its loads.",
+            min = tuning.min_observed_sessions,
+            share = tuning.always_on_share * 100.0,
+        ),
+    );
+    let table: Vec<Vec<String>> = rows
+        .iter()
+        .map(|(stat, verdict)| {
+            vec![
+                format!("{}/{}", stat.kind, stat.id),
+                scope_cell(&stat.scope, &stat.project),
+                stat.load_mode.clone(),
+                stat.loads.to_string(),
+                format!("{}/{}", stat.sessions, stat.observed_sessions),
+                tokens_paid(stat.static_tokens, stat.loads)
+                    .map_or_else(|| "?".to_string(), |n| n.to_string()),
+                stat.last_loaded_epoch.map_or_else(
+                    || "-".to_string(),
+                    |epoch| bucket_label(epoch, Bucket::Day, JST_OFFSET_SECS),
+                ),
+                verdict_cell(*verdict).to_string(),
+            ]
+        })
+        .collect();
+    render(
+        &[
+            "surface",
+            "scope",
+            "load mode",
+            "loads",
+            "sessions",
+            "tok paid",
+            "last loaded",
+            "status",
+        ],
+        &[
+            Align::Left,
+            Align::Left,
+            Align::Left,
+            Align::Right,
+            Align::Right,
+            Align::Right,
+            Align::Left,
+            Align::Left,
+        ],
+        &table,
+        format,
+    );
+    Ok(())
+}
+
+fn verdict_rank(verdict: LoadVerdict) -> u8 {
+    match verdict {
+        LoadVerdict::NeverLoaded => 0,
+        LoadVerdict::AlwaysLoaded => 1,
+        LoadVerdict::Selective => 2,
+        LoadVerdict::Unmeasured => 3,
+        LoadVerdict::Unconditional => 4,
+    }
+}
+
+fn verdict_cell(verdict: LoadVerdict) -> &'static str {
+    match verdict {
+        LoadVerdict::NeverLoaded => "NEVER LOADED",
+        LoadVerdict::AlwaysLoaded => "ALWAYS LOADED",
+        LoadVerdict::Selective => "",
+        LoadVerdict::Unmeasured => "(unmeasured)",
+        LoadVerdict::Unconditional => "(always-on)",
+    }
+}
+
 /// Sort key: real measured savings first (largest first), then unmeasured MCP
 /// schemas, then declutter-only.
 fn savings_rank(savings: StartupSavings) -> (u8, std::cmp::Reverse<u64>) {
@@ -2448,6 +4067,20 @@ fn savings_cell(savings: StartupSavings, startup_tokens: Option<u64>) -> String 
     }
 }
 
+/// The suggestion for one wedge row. An unused hook is not clutter but a
+/// matcher that selected nothing, which is what the reader has to fix.
+fn waste_suggestion(
+    kind: &str,
+    wedge: Wedge,
+    savings: StartupSavings,
+    on_demand: Option<u64>,
+) -> String {
+    if kind == "hook" && wedge == Wedge::Unused {
+        return "its matcher never matched a call: fix the matcher, or drop the hook".to_string();
+    }
+    savings_suggestion(wedge, savings, on_demand)
+}
+
 /// A suggestion honest about whether removal saves context or only declutters —
 /// naming the body cost as an invocation cost so it is not read as a saving.
 fn savings_suggestion(wedge: Wedge, savings: StartupSavings, on_demand: Option<u64>) -> String {
@@ -2455,6 +4088,21 @@ fn savings_suggestion(wedge: Wedge, savings: StartupSavings, on_demand: Option<u
         Some(n) => format!("body is {n} tok when invoked"),
         None => "body is on-demand".to_string(),
     };
+    let per_load = on_demand.map_or_else(String::new, |n| format!(", {n} tok per load"));
+    match wedge {
+        Wedge::NeverFires => {
+            return format!(
+                "never loaded: narrow the paths: globs, or delete (declutter only{per_load})"
+            );
+        }
+        Wedge::AlwaysLoaded => {
+            return format!(
+                "loads in almost every session{per_load}: drop paths: to load once at \
+                 start, or narrow the globs"
+            );
+        }
+        Wedge::Unused | Wedge::AlwaysOnHeavy | Wedge::CostlyRare => {}
+    }
     match savings {
         StartupSavings::Tokens(n) => format!("removing saves ~{n} tokens every session"),
         StartupSavings::UnknownSchema => {
@@ -2891,6 +4539,121 @@ mod tests {
         }
     }
 
+    /// A synthetic session whose middle line is cut mid multi-byte character
+    /// (`e5 a0`), as a truncated `api-request-blob` line can be.
+    fn transcript_with_an_invalid_utf8_line() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            br#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/synthetic/project","message":{"content":"hello"}}"#,
+        );
+        bytes.push(b'\n');
+        bytes.extend_from_slice(br#"{"type":"api-request-blob","blob":""#);
+        bytes.extend_from_slice(&[0xe5, 0xa0]);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(
+            br#"{"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","message":{"id":"msg_1","model":"claude-opus-4-7","usage":{"input_tokens":1,"output_tokens":7}}}"#,
+        );
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    fn a_transcript_with_an_invalid_utf8_line_is_read_and_its_other_lines_kept() {
+        let path = TempPath::new("invalid-utf8.jsonl");
+        let bytes = transcript_with_an_invalid_utf8_line();
+        fs::write(&path.0, &bytes).unwrap();
+
+        let decoded = read_transcript(&path.0).unwrap();
+
+        assert_eq!(decoded.invalid_lines, 1);
+        assert_eq!(decoded.byte_len, bytes.len());
+        assert_eq!(
+            session_cwd(&decoded.text).as_deref(),
+            Some("/synthetic/project")
+        );
+        assert_eq!(output_tokens(&parse_session(&decoded.text)), 7);
+    }
+
+    #[test]
+    fn a_subagent_transcript_with_an_invalid_utf8_line_still_yields_its_run() {
+        let mut root = std::env::temp_dir();
+        root.push(format!(
+            "cclens-test-{}-invalid-utf8-sub",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let transcript = root.join("session.jsonl");
+        let subagents = subagents_dir(&transcript);
+        fs::create_dir_all(&subagents).unwrap();
+        fs::write(&transcript, b"").unwrap();
+        fs::write(
+            subagents.join("agent-a1.jsonl"),
+            transcript_with_an_invalid_utf8_line(),
+        )
+        .unwrap();
+        let mut invalid = InvalidUtf8::default();
+
+        let (runs, _) = subagent_runs(&transcript, &mut invalid);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].out_tokens, 7);
+        assert_eq!(invalid, InvalidUtf8 { lines: 1, files: 1 });
+    }
+
+    fn stats_with(invalid_utf8: InvalidUtf8) -> AnalyzeStats {
+        AnalyzeStats {
+            sessions: 2,
+            skipped: 0,
+            spans_total: 0,
+            surface_count: 0,
+            denials: 0,
+            invalid_utf8,
+        }
+    }
+
+    #[test]
+    fn the_analyze_summary_reports_lines_decoded_lossily() {
+        let stats = stats_with(InvalidUtf8 { lines: 3, files: 2 });
+
+        let line = analyze_summary(&stats, 0, 0, Path::new("x.db"));
+
+        assert!(
+            line.contains(", 3 invalid UTF-8 line(s) in 2 file(s) decoded lossily -> x.db"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_analyze_summary_omits_the_repair_clause_on_a_clean_run() {
+        let line = analyze_summary(&stats_with(InvalidUtf8::default()), 0, 0, Path::new("x.db"));
+
+        assert!(!line.contains("UTF-8"), "{line}");
+    }
+
+    #[test]
+    fn the_auto_refresh_line_reports_lines_decoded_lossily() {
+        // A report refreshes the store itself; a repair made there must surface
+        // too, since the repaired file is then fingerprinted and skipped.
+        let line = refresh_line(&stats_with(InvalidUtf8 { lines: 1, files: 1 }));
+
+        assert_eq!(
+            line,
+            "store: refreshed just now (2 transcript(s) re-analyzed, 0 unchanged, \
+             1 invalid UTF-8 line(s) in 1 file(s) decoded lossily)"
+        );
+    }
+
+    #[test]
+    fn the_auto_refresh_line_omits_the_repair_clause_on_a_clean_run() {
+        let line = refresh_line(&stats_with(InvalidUtf8::default()));
+
+        assert_eq!(
+            line,
+            "store: refreshed just now (2 transcript(s) re-analyzed, 0 unchanged)"
+        );
+    }
+
     #[test]
     fn write_private_file_refuses_a_path_that_already_exists() {
         // The temp dir is shared, so a same-user process can pre-create the
@@ -2985,6 +4748,61 @@ mod tests {
     }
 
     #[test]
+    fn a_load_inside_a_worktree_folds_onto_the_parent_checkout() {
+        assert_eq!(
+            fold_worktree_path(
+                "/tmp/example/repo/.wt/feat-x/.claude/rules/rust.md",
+                "/tmp/example/repo/.wt/feat-x/src"
+            ),
+            "/tmp/example/repo/.claude/rules/rust.md"
+        );
+    }
+
+    #[test]
+    fn a_load_outside_the_worktree_keeps_its_path() {
+        assert_eq!(
+            fold_worktree_path(
+                "/tmp/example/home/.claude/rules/rust.md",
+                "/tmp/example/repo/.wt/feat-x"
+            ),
+            "/tmp/example/home/.claude/rules/rust.md"
+        );
+    }
+
+    #[test]
+    fn a_load_in_a_plain_checkout_keeps_its_path() {
+        assert_eq!(
+            fold_worktree_path(
+                "/tmp/example/repo/.claude/rules/rust.md",
+                "/tmp/example/repo"
+            ),
+            "/tmp/example/repo/.claude/rules/rust.md"
+        );
+    }
+
+    #[test]
+    fn a_worktree_named_like_its_marker_folds_at_segment_boundaries() {
+        assert_eq!(
+            fold_worktree_path(
+                "/tmp/example/repo/.wt/wt/.claude/rules/rust.md",
+                "/tmp/example/repo/.wt/wt"
+            ),
+            "/tmp/example/repo/.claude/rules/rust.md"
+        );
+    }
+
+    #[test]
+    fn a_backslash_worktree_load_folds_too() {
+        assert_eq!(
+            fold_worktree_path(
+                r"C:\repo\.wt\feat-x\.claude\rules\rust.md",
+                r"C:\repo\.wt\feat-x"
+            ),
+            r"C:\repo\.claude\rules\rust.md"
+        );
+    }
+
+    #[test]
     fn normalize_root_folds_a_worktree_path_onto_its_repo() {
         assert_eq!(
             normalize_root("/tmp/example/repo/.wt/feat-x"),
@@ -3042,6 +4860,15 @@ mod tests {
         assert_eq!(
             savings_cell(StartupSavings::Tokens(922), Some(922)),
             "922/sess".to_string()
+        );
+    }
+
+    #[test]
+    fn a_never_firing_rule_is_suggested_as_declutter_with_its_per_load_cost() {
+        let suggestion = savings_suggestion(Wedge::NeverFires, StartupSavings::Declutter, Some(80));
+        assert_eq!(
+            suggestion,
+            "never loaded: narrow the paths: globs, or delete (declutter only, 80 tok per load)"
         );
     }
 

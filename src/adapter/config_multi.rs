@@ -39,17 +39,17 @@ pub fn read(agent: &str, home: &Path, projects: &[String]) -> Result<Vec<Value>>
             ));
             rows.extend(surfaces.into_iter().map(|s| surface_row("claude", s)));
             for project in projects {
-                let root = PathBuf::from(project);
-                if !root.is_dir() {
+                let project_root = PathBuf::from(project);
+                if !project_root.is_dir() {
                     continue;
                 }
                 check_dirs(&[
-                    root.join(".claude/skills"),
-                    root.join(".claude/rules"),
-                    root.join(".claude/agents"),
+                    project_root.join(".claude/skills"),
+                    project_root.join(".claude/rules"),
+                    project_root.join(".claude/agents"),
                 ])?;
                 rows.extend(
-                    claude::read_project_surfaces(&root, project, Some(home))
+                    claude::read_project_surfaces(&project_root, project, Some(home), Some(&root))
                         .into_iter()
                         .map(|s| surface_row("claude", s)),
                 );
@@ -397,6 +397,28 @@ mod tests {
         }
 
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn home_project_does_not_catalog_global_claude_surfaces_twice() {
+        let home = std::env::temp_dir().join(format!("cclens-global-alias-{}", std::process::id()));
+        let skill = home.join(".claude/skills/example/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::write(
+            &skill,
+            "---\nname: example\ndescription: Synthetic fixture\n---\nExample body\n",
+        )
+        .unwrap();
+
+        let rows = read("claude", &home, &[home.display().to_string()]).unwrap();
+        let skills: Vec<_> = rows.iter().filter(|row| row["kind"] == "skill").collect();
+        assert_eq!(
+            skills.len(),
+            1,
+            "global config must not be counted as project config"
+        );
+        assert_eq!(skills[0]["scope"], "global");
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

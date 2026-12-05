@@ -23,9 +23,14 @@ identifying the configuration surface it exercises (the join key into
 | `prompt` | — (user input; raw material for skill extraction) | point event; text referenced, not stored |
 | `tool_error` | — (a failed `tool_result`) | point event; friction category in `surface_id`, a short error-text excerpt in `source`, the originating tool name in `model`, the call's target (file_path / command) in `target` |
 | `file_edit` | — (an Edit/Write target) | point event; the file's **basename** in `surface_id`, its **full path** in `target` |
-| `bash_cmd` | — (a Bash invocation) | point event; the command's leading word in `surface_id` |
+| `bash_cmd` | — (a Bash invocation) | point event; the command's leading word in `surface_id`, its **check key** (below) in `target` when it runs a test/build/lint check, the run's outcome in `source` (`ok`, or the friction category it failed with; NULL when no result was seen), what the check itself said in `check_outcome` (same vocabulary; NULL when the run says nothing about the check), `unsandboxed` in `model` when it ran with the sandbox disabled |
 | `compaction` | — (a `compact_boundary`) | point marker, used by the context metric |
 | `permission_prompt` | `permission` | point event (friction signal) — partly heuristic source |
+| `tool_call` | — (any tool call, built-in or MCP, main thread or subagent) | point event; the tool name in `surface_id`, its result (`ok` / `failed` / `denied` — refused before it ran / `pending` — no result recorded yet) in `source`. The trigger a tool-event hook's matcher is counted against (`surfaces.md`) |
+| `context_load` | `rule` / `claude_md`, joined by path (below) | point event; the loaded file's **canonical path** in `target`, the file class (`rule` / `claude_md` / `memory`) in `surface_id`, when it loaded (`startup` / `on_demand`) in `source`, the Claude Code version that wrote the record in `model` |
+
+Hook activity is recorded beside the spine, in `hook_runs` (below and
+`storage.md`), not as `events` rows.
 
 New kinds are added additively as the adapter learns to recognise new signals
 (`session-format.md`); the schema's loose `kind` / `surface_*` columns
@@ -70,9 +75,171 @@ Two kinds carry caveats that downstream reports must honour:
   session. A split under-reports a real burst; a merge invents one that never
   happened, and the merge is what makes the report untrustworthy.
 
-Surfaces that emit no event at all — `rule`, `hook`, `claude_md` — never produce
-rows here. That is expected, not missing data; `surfaces.md` classifies them as
-catalog-only so their absence of events is never read as disuse.
+- **`context_load`** is one config file entering the context: every file a
+  session starts with, and every `paths:`-conditional rule or subdirectory
+  `CLAUDE.md` loaded later because a matching file was touched
+  (`session-format.md`). Its identity is the **path**, not a `(kind, id)`: the
+  transcript names a file, and only the catalog knows which surface that file
+  is. So `surface_kind` stays NULL and the join resolves `target` against the
+  catalog's canonical path at read time (`storage.md` `context_loads` view) —
+  a rule that is renamed, moved between scopes or deleted keeps its load
+  history under the path it had, instead of an id frozen at ingest that the
+  catalog may no longer contain. Loads read from a subagent's transcript are
+  the parent session's events: the rule fired inside that session's work, and
+  some rules only ever fire inside a subagent. A file loaded inside the session's
+  worktree checkout is recorded as the same file in the parent checkout, the
+  way the session itself is folded onto the parent project (`storage.md`
+  "Project normalization"): the catalog is scanned at the parent's root, so an
+  unfolded path would miss it while the session still counted as observed,
+  and the rule would read as never firing. A file loaded again in the same
+  session (after a compaction) is a second event, because its tokens are paid
+  again.
+
+  What a load costs is the file's static weight, once per load — the catalog
+  figure (`config-format.md`), not a measurement; no record reports the tokens
+  an injection added.
+
+- **`bash_cmd`** carries three details beyond the leading word, each answering
+  a question the leading word cannot. The **check key** names *which check* a
+  command ran, so two runs of one check compare equal however they were
+  spelled; the **outcome** says whether the run failed and the **check
+  outcome** whether the check did — two facts, because a run the sandbox
+  refused failed while the check it carried never reported, and the retry
+  count needs the first while the loop detector needs the second; the
+  **sandbox flag** says it ran outside the sandbox, so a retry can be told
+  from a first attempt. The full command is not stored — the key is all either
+  detector needs, and the failing command of a broken run is already in its
+  `tool_error` row's `target`.
+
+A `hook` emits no event row of its own — it is counted from the `tool_call`
+(or prompt / session) rows its trigger selects, and its runs live in
+`hook_runs` — and `rule` / `claude_md` emitted none before Claude Code wrote
+load records. That is expected, not missing data; `surfaces.md` classifies them
+so an absence of events is never read as disuse.
+
+## Hook runs
+
+A **hook run** is one trace Claude Code left of a hook doing something: a block,
+a failure, a recorded success, or context it injected (`session-format.md`). It
+carries the hook's event, the value its matcher was tested against (`subject` —
+the tool name for a tool event), the command when recorded, an **outcome**
+(`blocked` / `error` / `ok` / `context`), and whatever the trace measured: exit
+code, `duration_ms`, and `context_tokens` (the injected text weighed like config
+text, `config-format.md`).
+
+Runs are **not** a fire count — a silent pass leaves none — so they never stand
+in for uses; the trigger does (`surfaces.md`). Per hook the core rolls them up
+(`core::hook::rollup`):
+
+| Metric | Definition |
+| --- | --- |
+| `triggers` | Occurrences its matcher selects in the window — the uses figure; unknown for an event with no countable trigger |
+| `blocks` / block rate | `blocked` runs, and blocks over triggers (no rate without a known trigger) |
+| `errors` | `error` runs — the hook itself failed (non-blocking) |
+| duration total / p50 / p95 | Over runs that recorded `duration_ms`. Only failures, recorded successes and stop-hook summaries carry one, so this is the wall-clock tax of the runs that were *seen*, labelled with how many measured |
+| context tokens | Sum of `context_tokens`, with the injection count |
+
+**Always-on context.** A `UserPromptSubmit` or `SessionStart` hook that injects
+context does so on every prompt or every session — the same kind of cost as an
+always-on rule, only paid per turn. Its rollup reports the mean tokens per
+injection and the share of triggers that injected, so a hook adding a few
+hundred tokens to every prompt is read as the standing tax it is.
+
+### What a block costs
+
+A blocked call is not the end of the work: the agent rewrites it and tries
+again. Its cost is measured per block as **retry calls** — the tool calls issued
+after the block was seen (a call sent alongside the blocked one, in the same
+response, was already on its way and is no retry) up to and including the first later call of the *same tool* that
+succeeded (`core::hook::retry_calls`), within the transcript — main thread or
+subagent — the block happened in. The search gives up at the next human turn
+(the user took over, or the intent changed), at the end of the transcript, and
+at a same-tool call with no result yet (a session analyzed mid-call), which
+would otherwise pass for a success; such a block is **unresolved** and carries
+no figure rather than a guess.
+
+This is a heuristic, labelled so: "the same tool succeeded" stands in for "the
+same intent passed", which the transcript cannot express. It over-counts when
+the agent detours through unrelated calls before retrying, and under-counts
+when the next same-tool call does something else entirely. It ranks which
+guards the agent keeps tripping over and how much each trip costs; it does not
+bill.
+
+### A check that keeps failing is thrash too
+
+File thrash catches an agent re-editing one file; it misses the same struggle
+seen from the other side — one check (`cargo test`, `just check`) run, failing,
+an edit, run again, failing again. The user's own rule caps that at three fix
+rounds before asking, so a check still failing after three fix attempts — four
+failing runs with edits between them — is the signal (`core::thrash`).
+
+The **check key** is the command normalised to the runner and its subcommand
+(`cargo test`, `just check`, `npm run lint`): each `&&` / `;` / `|` segment has
+its directory changes, environment assignments, redirections and wrappers
+(`timeout`, `env`, `nix develop -c`) stripped — separators inside quotes or
+escaped do not split, so a message that merely mentions a check
+(`jj describe -m "fix; cargo test passes"`) is not read as running it, and a
+heredoc body is data, not commands — and every segment that invokes a
+**known check runner** contributes its key; a compound command keys on all of
+them in order. Flags and targets are dropped (`cargo test -p a` and
+`cargo test --lib` are one check) because a loop that narrows its target while
+still failing is the same loop. The runner list is curated and therefore a
+heuristic: a command not on it never forms a loop, which keeps `rg` exiting 1
+on no match — a non-failure that edits naturally surround — out of the signal.
+An unrecognised runner is an under-report, never a false loop.
+
+An **episode** is grouped per `(session, check key)`, for the same reason file
+thrash groups per session: parallel sessions running one check must not merge
+into one agent looping. In transcript order, a failing run opens an episode —
+it is the problem, not a fix attempt, so it is no round however much was edited
+before it; each later failing run is a **round** when at least one file was edited since
+the previous failing run, and a bare re-run otherwise (counted in `failures`,
+not in `rounds` — re-running unchanged code is not a fix attempt). A passing
+run of that check closes the episode as **resolved**; the end of the session
+closes it **unresolved**. A run whose outcome was never seen is skipped rather
+than read as either.
+
+A check's outcome is not always its exit status. Agents routinely run checks as
+`cargo test 2>&1 | tail -20`, and a pipeline's status is its last command's, so
+the transcript records success while the output shows the runner failing — in
+the observed data about a quarter of piped check runs. Taken at face value those
+runs close every loop they belong to, which hides exactly the episodes this
+signal exists for. So for a check run whose exit was clean, the runner's own
+summary line decides (`core::friction::masked_failure` — `test result: FAILED`,
+a non-zero `N fail`, `error[E…]`, `error TS…`, a failed `just` recipe), and
+that overriding outcome is what `bash_cmd.check_outcome` stores. The converse holds
+too: a recorded failure is the check's only when the check is the command's
+last segment. After `| grep FAILED` or `&& rg …` the status is that command's —
+`grep` exits 1 precisely when a passing run printed nothing to match — so the
+failure is taken from the runner's output alone, and is unknown without it. So
+is a failure the check could not have produced — a missing path, a sandbox
+refusal, a hook block, a stop: `cd /missing && cargo test` ran no tests
+(`ErrorCategory::is_check_failure`). Separators inside a redirection
+(`2>&1`, `&>`) separate nothing, and a comment runs nothing. Likewise only
+directory changes and environment setup may precede the check: after
+`false && cargo test` the status may be `false`'s, with no test run. An or-list
+(`cargo test || true`) decouples the status from the check in both directions,
+so only the runner's output can speak for it, and so does a job sent to the
+background with a lone `&`, whose status the command never waits for. It is a lexical
+heuristic over runner output, asked only of check runs, never of arbitrary
+commands, and a failure it misses errs towards closing a loop, not inventing
+one.
+
+Episodes of at least `MIN_CHECK_ROUNDS` (3) rounds are kept; the threshold is a
+parameter of the detector so tests pin it.
+
+### An unsandboxed retry is the cost of a sandbox refusal
+
+The sandbox's friction does not end at the failure: the agent's usual answer is
+to run the command again with the sandbox disabled, which costs a turn and runs
+the command unprotected. A Bash run is an **unsandboxed retry** when it ran with
+the sandbox disabled and the previous Bash run *in the same session* ran inside
+it and failed (`core::thrash::count_unsandboxed_retries`). The flag is
+structural; the causal link — that the failure prompted the retry — is
+inferred from adjacency, so the count is an upper bound on retries the sandbox
+actually caused. The subset whose preceding failure was itself classified as a
+sandbox denial is reported beside it, and that is the figure an allowlist entry
+would remove.
 
 A **span** is an event with a duration window — currently `skill_invocation`.
 The rest of this spec is mostly about spans, since that is where boundary and
@@ -207,9 +374,22 @@ spawn counts can differ by an order of magnitude in output, and the spawn count
 alone cannot tell them apart; without runs, the largest figure in the report is
 the one nothing can be done about.
 
-A run carries the agent type, its own output tokens, its model, its depth in the
-spawn tree, and the ids that link it back: its own `tool_use_id`, its parent
-run, and the **root** `tool_use_id` its tree started at (`core::subagent`).
+A run carries the agent type, its own output tokens and prompt tokens, the model
+it **ran on** and the model it was **asked for**, its depth in the spawn tree,
+and the ids that link it back: its own `tool_use_id`, its parent run, and the
+**root** `tool_use_id` its tree started at (`core::subagent`).
+
+- **Ran on vs asked for are two facts.** The sidecar records the model the
+  spawning call named (an alias such as `opus`, or `inherit`, or nothing); the
+  run's own transcript records the model that actually answered. Only the second
+  says what the tokens cost; only the first says whether anyone chose it.
+  Collapsing them would hide exactly the case worth seeing — a run that nobody
+  pinned and that silently ran on the main loop's model.
+- **Prompt tokens are summed once per response.** A run's `prompt_tokens` is the
+  sum, over its API responses, of the full prompt each one was sent (uncached,
+  cache-read and cache-written input together). Output alone undersells a
+  subagent: most of what it costs is re-reading its own growing context, and
+  that is where a cheaper model tier pays off.
 
 - **Every run counts once, at its own cost, whatever its depth.** A nested run
   is the agent that wrote those tokens; folding it into its parent's type would
@@ -283,6 +463,41 @@ This is why the spawn stays a point event rather than growing a window: its cost
 is measured in the subagent's transcript, not inferred from main-thread records
 inside a guessed boundary.
 
+### Model choice at spawn
+
+Every subagent runs on *some* model; the question a configuration can act on is
+**who chose it**. An `agent_spawn` event therefore keeps two models of its own:
+the one its call **requested** (the `Agent` input's model, as the caller wrote
+it — absent when the call named none) and the **caller's** model, the
+main-loop model of the turn that made the call. Joined to its run's model and to
+the `model` its agent's definition pins (the catalog's agent attributes,
+`surfaces.md`), each spawn is classified (`core::subagent::ModelChoice`):
+
+| Choice | When |
+| --- | --- |
+| `explicit` | The call named a model. |
+| `agent_default` | The call named none and the agent's definition pins one — or, with no pin on record, the run ran on a model other than the caller's, so a built-in default picked it. |
+| `inherited` | The call named none (or asked to `inherit`), no definition pins one, and the run ran on the caller's model — the main loop's tier was spent on the subagent by default. |
+| `unknown` | The call named none, nothing pins one, and there is nothing to compare — no run is left to say what it ran on, or the caller's model is unknown. |
+
+The pin is consulted before the model comparison because the comparison alone
+cannot tell a definition that pins the main loop's own tier from no pin at all:
+both run on the caller's model. The pin is read from today's definition (the
+effective one for the spawn's project) — the catalog keeps no history, so a pin
+added later reclassifies earlier spawns.
+
+`inherited` is the share that matters: it is main-loop spend nobody decided on,
+and the place a per-task tier (an explicit `model`, or one pinned in the agent's
+definition — `surfaces.md`) would cut cost. The classification compares full
+model ids, never tier names, so it holds for any model family. The requested
+model is kept as written — not the run's sidecar — because the call is what the
+caller controls; a hook that rewrites the input before launch shows up as a run
+whose sidecar names a model the call did not.
+
+Only main-thread calls are classified: a nested spawn's call lives in its
+parent's transcript, outside the events spine. Nested runs still appear in the
+per-agent × model cost rollup, which is built from runs.
+
 ### Per-span attribution is window-bounded, not authoritative
 
 Attribution joins a subagent to the span whose window contains its `Agent`
@@ -307,9 +522,97 @@ that total (`subagent_runs`) is exact for the same reason wherever it exists.
 The two are recorded separately, so the split can cover only part of the total
 in a store that outlived the transcripts behind it; see the runs section above.
 
+## Prompt cache
+
+Every request re-sends the whole prompt, and what it costs depends on how much
+of that prompt the API could **read** from its cache rather than **write** into
+it again or take **uncached**. A context-size figure cannot see this: a session
+whose cache keeps breaking pays for the same tokens over and over at the write
+rate while its prompt size looks unremarkable. So the cache is measured on its
+own, per **main-thread API request** (`core::cache`).
+
+A request is one API response, not one transcript line: the adapter keeps the
+first line of each response id and drops the repeats (the "one message, several
+records" rule above — every line of a response carries the same cache figures,
+so a later line adds nothing). Locally generated turns are not requests and are
+dropped. Subagent transcripts are not read here: each subagent builds its own
+cache from its own prompt, so mixing its requests into the main thread's
+sequence would make every spawn look like a break.
+
+Each request carries `cache_read`, `cache_write_5m`, `cache_write_1h` and
+`uncached` tokens, the cache lifetime it asked for, and the identity of its
+request shape (the tool definitions and system blocks it was sent with).
+
+| Metric | Definition |
+| --- | --- |
+| hit rate | `cache_read / (cache_read + cache_write + uncached)` summed over the requests in scope — a share of prompt tokens, not of requests, because one break of a large prompt matters more than many small hits. |
+| 1h write share | `cache_write_1h / cache_write`. A 1-hour write costs more than a 5-minute one, so a high share is only worth it when idle gaps actually exceed five minutes. |
+| rebuilt tokens | For a **break** (below): the tokens the previous request had cached that this one had to write again — `min(prev(cache_read + cache_write) − cache_read, cache_write)`. This is the cost of the break, separate from the new tokens the turn would have written anyway. The cap matters after a compaction: the prompt shrank, so most of the old prefix was dropped rather than re-paid, and counting all of it would rank compaction by tokens nobody wrote. |
+| re-cached after idle | Rebuilt tokens of breaks whose cause is `idle_expired`. |
+
+### When the cache broke
+
+A request **breaks** the cache when it reads less than `MIN_REUSE` (a tuning
+constant, half) of what the previous request had cached. Real sessions are
+sharply bimodal — a request reuses all of the previous prefix or almost none of
+it — so the threshold only has to separate the two modes, and a request that
+trims a little (thinking cleared from history) is not a break. The first request
+of a session has nothing to compare against and is never a break; its writes
+are the session's cold start.
+
+A break is given the **one** most likely cause, checked in this order, because
+several can coincide and the first one alone would have broken the cache:
+
+1. `idle_expired` — the gap since the previous request exceeds that request's
+   cache lifetime (the one it asked for; else the one it wrote with; else, for
+   a pure hit that shows neither, the last lifetime seen in the session; else
+   five minutes). A pure hit inherits rather than defaulting, or every hit would
+   look like a switch to five minutes and the next write like a switch back. Nothing else needs explaining: an expired cache is
+   gone whatever else changed.
+2. `model_switch` — the model differs from the previous request's; caches are
+   per model.
+3. `ttl_changed` — the request's cache lifetime differs from the previous
+   request's. Observed: a session's early requests written with the 5-minute
+   lifetime, then a switch to 1-hour that read nothing back. This is the
+   likeliest explanation the transcript offers, not a documented rule, which is
+   why it ranks below the two causes that certainly discard the cache.
+4. `compaction` — a compaction happened between the two requests and rewrote
+   the history.
+5. `tools_changed` — the request shape changed and its tool list differs.
+6. `system_changed` — the request shape changed and only the system blocks
+   differ.
+7. `shape_changed` — the shape id changed but the shapes themselves were not
+   recorded, so what changed is unknown.
+8. `unknown` — none of the above was observed.
+
+Idle comes first even when a compaction coincides, because upstream compacts an
+idle session on purpose once its cache has expired: the compaction is the
+consequence, the idle gap the cause.
+
+### Which surfaces break it
+
+The per-session cause is what `/cost` already shows; the cross-session question
+is *which configuration keeps breaking the cache*. A `tools_changed` break names
+the tools added, removed or redefined (same name, different definition) between
+the two shapes, each mapped to a surface: an
+MCP tool to its `mcp_server`, any other tool to `tool` (a built-in or deferred
+tool loaded mid-session). An MCP server that connects late, or a deferred tool
+loaded on demand, changes the tool list and therefore the cached prefix; ranking
+those surfaces across sessions is what turns a per-session miss into a config
+fix. A break with several changed surfaces credits its rebuilt tokens to each, so
+per-surface figures rank surfaces and are not summed.
+
+Shape changes are attributed only on breaks. Most shape changes in real data do
+not break the cache (a deferred tool can be appended after the cached prefix),
+so counting every change would blame surfaces for costs they did not cause.
+Announcements that a tool or an MCP server's instructions became available are
+not a cause on their own either: they are appended as messages, after the
+cached prefix, and when they do bring a new tool definition into the request the
+shape diff above sees it.
+
 ## Determinism
 
-The core takes the session's records plus tuning constants (`IDLE_GAP`) and
+The core takes the session's records plus tuning constants (`IDLE_GAP`, `MIN_REUSE`) and
 returns events with no hidden inputs — no clock reads, no randomness. Identical
 records in always produce identical events out, so every rule above is pinned by
 a fixture test.
