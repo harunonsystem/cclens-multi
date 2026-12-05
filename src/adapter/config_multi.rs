@@ -51,6 +51,7 @@ pub fn read(agent: &str, home: &Path, projects: &[String]) -> Result<Vec<Value>>
                 rows.extend(
                     claude::read_project_surfaces(&project_root, project, Some(home), Some(&root))
                         .into_iter()
+                        .filter(|surface| surface.kind != "hook")
                         .map(|s| surface_row("claude", s)),
                 );
             }
@@ -418,6 +419,35 @@ mod tests {
             "global config must not be counted as project config"
         );
         assert_eq!(skills[0]["scope"], "global");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn multi_inventory_excludes_hook_bodies() {
+        let home = std::env::temp_dir().join(format!("cclens-hook-privacy-{}", std::process::id()));
+        let project = home.join("project");
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        fs::write(project.join("CLAUDE.md"), "Synthetic project instructions").unwrap();
+        fs::write(
+            project.join(".claude/settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[
+            {"type":"command","command":"echo synthetic_command_body"},
+            {"type":"prompt","prompt":"synthetic_prompt_body"},
+            {"type":"http","url":"https://example.invalid/synthetic_hook_path"}
+        ]}]}}"#,
+        )
+        .unwrap();
+        let rows = read("claude", &home, &[project.display().to_string()]).unwrap();
+        assert!(rows.iter().any(|row| row["kind"] == "claude_md"));
+        assert!(!rows.iter().any(|row| row["kind"] == "hook"));
+        let output = serde_json::to_string(&rows).unwrap();
+        for body in [
+            "synthetic_command_body",
+            "synthetic_prompt_body",
+            "synthetic_hook_path",
+        ] {
+            assert!(!output.contains(body));
+        }
         fs::remove_dir_all(home).unwrap();
     }
 

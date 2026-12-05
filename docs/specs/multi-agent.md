@@ -86,8 +86,9 @@ edit timeline. Row limits bound output, not the events needed for exact totals.
 Input JSONL files, ATIF JSON files, and the OpenCode/Antigravity databases are opened read-only. Stored multi_* facts
 contain counters, classifications and source references, never prompt bodies,
 command bodies, configuration bodies or authentication material. Claude project configuration that resolves to the global configuration root is
-not catalogued again under project scope. The upstream
-Claude tables retain their existing bounded error excerpts. Evidence
+not catalogued again under project scope. Hook surfaces are excluded from the
+multi-agent inventory because their IDs contain command, prompt or URL bodies.
+The upstream Claude tables retain their existing bounded error excerpts. Evidence
 references use one-based JSONL lines, ATIF step IDs, or SQLite table and row IDs.
 
 Runtimes can write machine context as user-role text. The shared adapter prompt

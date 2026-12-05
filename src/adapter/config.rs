@@ -523,13 +523,16 @@ pub fn read_project_surfaces(
         surfaces.extend(read_agent_surfaces(&claude.join("agents"), &scope));
     }
     surfaces.extend(read_mcp_server_surfaces(&root.join(".mcp.json"), &scope));
-    surfaces.extend(read_hook_surfaces(
-        &[
-            claude.join("settings.json"),
-            claude.join("settings.local.json"),
-        ],
-        &scope,
-    ));
+    let settings_files: Vec<_> = [
+        claude.join("settings.json"),
+        claude.join("settings.local.json"),
+    ]
+    .into_iter()
+    .filter(|path| {
+        !config_root.is_some_and(|config| same_file(path, &config.join("settings.json")))
+    })
+    .collect();
+    surfaces.extend(read_hook_surfaces(&settings_files, &scope));
     // A repo that serves both agent conventions usually ships `AGENTS.md` as a
     // symlink to `CLAUDE.md`; listing `CLAUDE.md` first makes it the one that
     // is reported when the pair resolves to one file.
@@ -1479,6 +1482,49 @@ mod tests {
     fn settings_without_hooks_or_unreadable_yield_nothing() {
         assert!(hook_surfaces(r#"{"permissions": {}}"#, "s", &Scope::Global).is_empty());
         assert!(hook_surfaces("not json", "s", &Scope::Global).is_empty());
+    }
+
+    #[test]
+    fn project_hooks_skip_global_settings_but_keep_local_settings() {
+        let home = scratch_dir("hooks-home-global");
+        let config = home.join(".claude");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"global-check"}]}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            config.join("settings.local.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"local-check"}]}]}}"#,
+        )
+        .unwrap();
+        let surfaces = read_project_surfaces(&home, "home", None, Some(&config));
+        assert_eq!(kinds_and_ids(&surfaces), [("hook", "Stop[*] local-check")]);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_hooks_skip_a_settings_file_linked_to_global_config() {
+        let root = scratch_dir("hooks-global-link");
+        let config = root.join("global");
+        let project = root.join("project");
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        fs::write(
+            config.join("settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"global-check"}]}]}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            config.join("settings.json"),
+            project.join(".claude/settings.json"),
+        )
+        .unwrap();
+        let surfaces = read_project_surfaces(&project, "project", None, Some(&config));
+        assert!(surfaces.iter().all(|surface| surface.kind != "hook"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

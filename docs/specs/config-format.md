@@ -90,6 +90,9 @@ winning.
 
 Hooks are read from `~/.claude/settings.json` and, per project, from
 `.claude/settings.json` and `.claude/settings.local.json` (`read_hook_surfaces`).
+A project settings file resolving to the global `settings.json` is excluded
+to avoid duplicate hook definitions; a distinct `settings.local.json` remains
+project configuration.
 The shape is `hooks.<Event>[].{matcher, hooks[].{type, command}}`; every entry
 of `hooks[]` is one surface, so two commands under one matcher are two hooks.
 Its id is `<Event>[<matcher>] <command>` (`core::hook::HookDef::id`) — an
