@@ -75,6 +75,8 @@ cclens-multi claude inventory --frozen --json
 cclens-multi claude overhead --frozen --json
 ```
 
+`claude cache`・`claude hooks`・`claude rules`・`claude effect` で、本家のキャッシュ効率・hook/ruleの実行実績・設定変更前後の比較を利用できる。これらはClaudeの記録を対象とする。
+
 互換側の `--scope`・`--by`・`--format` は本家の仕様を保つ。`--json` は `--format json` の別名。`optimize` は `--print` を付けた提案文の出力だけを許可する。設定の自動変更は行わない。
 
 ## 開発・検証

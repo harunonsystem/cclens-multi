@@ -2,7 +2,11 @@
 //! This layer is the tool's primary test surface (see `.claude/rules/tdd.md`).
 
 pub mod bucket;
+pub mod cache;
+pub mod context_load;
+pub mod effect;
 pub mod friction;
+pub mod hook;
 pub mod metrics;
 pub mod optimize;
 pub mod path;
@@ -12,4 +16,5 @@ pub mod span;
 pub mod subagent;
 pub mod surface;
 pub mod thrash;
+pub mod tool_load;
 pub mod usage;

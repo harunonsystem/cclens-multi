@@ -11,12 +11,54 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::adapter::config::approx_tokens;
+use crate::core::context_load::{ContextLoad, FileClass, LoadTrigger};
 use crate::core::friction::{ErrorCategory, classify_error};
+use crate::core::hook::{CallResult, HookOutcome, HookTrace, Step};
 use crate::core::path::basename;
 use crate::core::prompt::{PromptBehavior, classify_prompt};
 use crate::core::span::{Record, RecordKind, Source};
+use crate::core::thrash::BashOutcome;
 
 const SYNTHETIC_MODEL: &str = "<synthetic>";
+
+/// A transcript file's bytes decoded to text, with what the decoding had to
+/// repair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTranscript {
+    /// The text, each invalid UTF-8 sequence replaced by U+FFFD.
+    pub text: String,
+    /// Lines that held invalid UTF-8 and were decoded lossily.
+    pub invalid_lines: usize,
+    /// The size of the raw input, which the lossy `text` need not match.
+    pub byte_len: usize,
+}
+
+/// Decode a transcript's raw bytes, never failing on invalid UTF-8.
+///
+/// Claude Code can write a line that is not valid UTF-8 — a truncated
+/// `api-request-blob` cut mid multi-byte character — and one such line must not
+/// cost the whole file, let alone the whole run. Decoding is lossy: the bad
+/// bytes become U+FFFD and the rest of the line, usually still valid JSON,
+/// parses as before. `\n` is ASCII and never part of a multi-byte sequence, so
+/// the repair stays within the line it occurs on (`docs/specs/session-format.md`).
+pub fn decode_transcript(bytes: &[u8]) -> DecodedTranscript {
+    let (text, invalid_lines) = match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_owned(), 0),
+        Err(_) => (
+            String::from_utf8_lossy(bytes).into_owned(),
+            bytes
+                .split(|&b| b == b'\n')
+                .filter(|line| std::str::from_utf8(line).is_err())
+                .count(),
+        ),
+    };
+    DecodedTranscript {
+        text,
+        invalid_lines,
+        byte_len: bytes.len(),
+    }
+}
 
 /// Parse one transcript's text into domain records, in file order. Two things
 /// are threaded across lines: the current turn's prompt id, stamped onto agent
@@ -36,6 +78,43 @@ pub fn parse_session(jsonl: &str) -> Vec<Record> {
         );
     }
     records
+}
+
+/// The full prompt size (uncached + cache-read + cache-written input) summed
+/// over a transcript's API responses, each counted once.
+///
+/// One response is written as several lines sharing a `message.id`, each
+/// repeating its usage, so a per-line sum would bill a response once per
+/// content block. The largest figure seen for an id stands for the response; a
+/// line without an id has nothing to reconcile against and counts as is.
+pub fn prompt_tokens(jsonl: &str) -> u64 {
+    let mut by_response: HashMap<String, u64> = HashMap::new();
+    let mut unidentified = 0;
+    for line in jsonl.lines() {
+        let Ok(raw) = serde_json::from_str::<Raw>(line) else {
+            continue;
+        };
+        if raw.kind.as_deref() != Some("assistant") {
+            continue;
+        }
+        let Some(message) = raw.message else {
+            continue;
+        };
+        let Some(usage) = message.usage else {
+            continue;
+        };
+        let size = usage.input_tokens.unwrap_or(0)
+            + usage.cache_read_input_tokens.unwrap_or(0)
+            + usage.cache_creation_input_tokens.unwrap_or(0);
+        match message.id {
+            Some(id) => {
+                let seen = by_response.entry(id).or_insert(0);
+                *seen = (*seen).max(size);
+            }
+            None => unidentified += size,
+        }
+    }
+    by_response.values().sum::<u64>() + unidentified
 }
 
 #[derive(Deserialize)]
@@ -138,7 +217,7 @@ fn assistant_records(
         .and_then(|content| content.as_array())
     {
         for block in blocks {
-            if let Some(kind) = tool_use_kind(block) {
+            if let Some(kind) = tool_use_kind(block, message.model.as_deref()) {
                 records.push(Record {
                     timestamp_ms: ts,
                     kind,
@@ -350,7 +429,7 @@ pub fn extract_tool_errors(jsonl: &str) -> Vec<ToolError> {
                     };
                     errors.push(ToolError {
                         epoch_ms: ts,
-                        category: denial.unwrap_or_else(|| classify_error(&content)),
+                        category: failure_category(content_value, &content, denial),
                         excerpt: content_value.map(error_excerpt).unwrap_or_default(),
                         tool,
                         target,
@@ -361,6 +440,41 @@ pub fn extract_tool_errors(jsonl: &str) -> Vec<ToolError> {
         }
     }
     errors
+}
+
+/// The friction category of one failed result, most structural source first:
+/// the entry's denial marker, then the harness's sandbox report, then the text.
+/// `json_text` is the content's JSON form, which the text heuristics match on.
+fn failure_category(
+    content: Option<&Value>,
+    json_text: &str,
+    denial: Option<ErrorCategory>,
+) -> ErrorCategory {
+    denial
+        .or_else(|| content.and_then(|c| sandbox_category(&result_text(c))))
+        .unwrap_or_else(|| classify_error(json_text))
+}
+
+/// The category of a refusal the Bash sandbox reported itself: a
+/// `<sandbox_violations>` block the harness appends to the result, one
+/// `deny <operation> <target>` line per refusal. A network operation is
+/// `SandboxNetwork`; any other refused operation is a write the sandbox
+/// guarded. `None` without a block, so the text classifier decides.
+fn sandbox_category(text: &str) -> Option<ErrorCategory> {
+    let (_, rest) = text.split_once("<sandbox_violations>")?;
+    let block = rest.split("</sandbox_violations>").next().unwrap_or(rest);
+    let operations: Vec<&str> = block
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("deny "))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    if operations.iter().any(|op| op.starts_with("network")) {
+        Some(ErrorCategory::SandboxNetwork)
+    } else if operations.is_empty() {
+        None
+    } else {
+        Some(ErrorCategory::SandboxWrite)
+    }
 }
 
 /// Whether a content block is a **failed** `tool_result`: flagged `is_error`, or
@@ -442,16 +556,21 @@ fn clean_truncate(s: &str) -> String {
 /// payload (a bare string, or the joined `text` blocks), whitespace-collapsed and
 /// truncated by Unicode scalar so multi-byte text is never split mid-character.
 fn error_excerpt(content: &Value) -> String {
-    let raw = match content {
+    clean_truncate(&result_text(content))
+}
+
+/// The readable text of a tool-result `content`: a bare string, or the joined
+/// `text` blocks. Line breaks survive, which the sandbox report is read by.
+fn result_text(content: &Value) -> String {
+    match content {
         Value::String(s) => s.clone(),
         Value::Array(items) => items
             .iter()
             .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
             .collect::<Vec<_>>()
-            .join(" "),
+            .join("\n"),
         other => other.to_string(),
-    };
-    clean_truncate(&raw)
+    }
 }
 
 /// One unit of work Claude performed: a Bash command or a file edit.
@@ -465,6 +584,23 @@ pub struct WorkEvent {
     /// two same-named files apart, which matters for thrash detection
     /// (`core::thrash`) even though it does not for a hotspot ranking.
     pub path: Option<String>,
+    /// What a Bash run did (`bash_cmd` only): the retry-loop and
+    /// unsandboxed-retry detectors read it (`core::thrash`).
+    pub bash: Option<BashRun>,
+}
+
+/// One Bash run as the detectors need it. The command and output are handed on
+/// whole so the core can derive the check key and spot a failure the exit
+/// status hid; neither is persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BashRun {
+    pub command: String,
+    /// `None` when the transcript holds no result for the call.
+    pub outcome: Option<BashOutcome>,
+    /// The result's readable text; empty when there is no result.
+    pub output: String,
+    /// Ran with the sandbox disabled (`dangerouslyDisableSandbox`).
+    pub unsandboxed: bool,
 }
 
 /// Extract work events from a transcript: the leading word of each Bash command
@@ -472,6 +608,7 @@ pub struct WorkEvent {
 /// drive the command-mix and file-hotspot views — where effort (and churn)
 /// concentrates.
 pub fn extract_work_events(jsonl: &str) -> Vec<WorkEvent> {
+    let outcomes = result_outcomes(jsonl);
     let mut events = Vec::new();
     for line in jsonl.lines() {
         let Ok(raw) = serde_json::from_str::<Raw>(line) else {
@@ -499,18 +636,49 @@ pub fn extract_work_events(jsonl: &str) -> Vec<WorkEvent> {
             let input = block.get("input");
             match name {
                 "Bash" => {
-                    if let Some(cmd) = input
+                    let Some(command) = input
                         .and_then(|i| i.get("command"))
                         .and_then(|v| v.as_str())
-                        .and_then(|c| c.split_whitespace().next())
-                    {
-                        events.push(WorkEvent {
-                            epoch_ms: ts,
-                            kind: "bash_cmd",
-                            id: cmd.to_string(),
-                            path: None,
+                    else {
+                        continue;
+                    };
+                    let Some(leading) = command.split_whitespace().next() else {
+                        continue;
+                    };
+                    let backgrounded = input
+                        .and_then(|i| i.get("run_in_background"))
+                        .and_then(|v| v.as_bool())
+                        == Some(true);
+                    // A background run's result only says it started — or, for
+                    // one the harness moved there on timeout, that it is still
+                    // going. Its real end is not in this record.
+                    let result = block
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|id| outcomes.get(id))
+                        .filter(|_| !backgrounded)
+                        .filter(|(_, text)| {
+                            !text
+                                .lines()
+                                .next()
+                                .is_some_and(|line| line.contains("moved to the background"))
                         });
-                    }
+                    let unsandboxed = input
+                        .and_then(|i| i.get("dangerouslyDisableSandbox"))
+                        .and_then(|v| v.as_bool())
+                        == Some(true);
+                    events.push(WorkEvent {
+                        epoch_ms: ts,
+                        kind: "bash_cmd",
+                        id: leading.to_string(),
+                        path: None,
+                        bash: Some(BashRun {
+                            command: command.to_string(),
+                            outcome: result.map(|(outcome, _)| *outcome),
+                            unsandboxed,
+                            output: result.map(|(_, text)| text.clone()).unwrap_or_default(),
+                        }),
+                    });
                 }
                 "Edit" | "Write" | "NotebookEdit" => {
                     if let Some(path) = input
@@ -522,6 +690,7 @@ pub fn extract_work_events(jsonl: &str) -> Vec<WorkEvent> {
                             kind: "file_edit",
                             id: basename(path).to_string(),
                             path: Some(path.to_string()),
+                            bash: None,
                         });
                     }
                 }
@@ -530,6 +699,460 @@ pub fn extract_work_events(jsonl: &str) -> Vec<WorkEvent> {
         }
     }
     events
+}
+
+/// A session's hook traces, plus the ordered calls and human turns a block's
+/// retry cost is measured over (`core::hook::retry_calls`).
+#[derive(Debug, Default, PartialEq)]
+pub struct HookActivity {
+    pub traces: Vec<HookTrace>,
+    pub steps: Vec<Step>,
+}
+
+/// The fields of a raw entry that hook traces live in.
+#[derive(Deserialize)]
+struct RawHookEntry {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    subtype: Option<String>,
+    timestamp: Option<String>,
+    #[serde(rename = "isMeta")]
+    is_meta: Option<bool>,
+    attachment: Option<Value>,
+    #[serde(rename = "hookInfos")]
+    hook_infos: Option<Vec<Value>>,
+    #[serde(rename = "preventedContinuation")]
+    prevented_continuation: Option<bool>,
+    #[serde(rename = "toolDenialKind")]
+    denial_kind: Option<String>,
+    message: Option<RawMessage>,
+}
+
+/// Extract the traces hooks left, and the session's call/turn sequence. Only
+/// what Claude Code recorded is read: a hook that passed silently left nothing
+/// (`docs/specs/session-format.md` "Hook traces").
+pub fn extract_hook_activity(jsonl: &str) -> HookActivity {
+    let mut activity = HookActivity::default();
+    // Call id -> its index in `steps`, so a later result can mark it failed.
+    let mut call_at: HashMap<String, usize> = HashMap::new();
+    for line in jsonl.lines() {
+        let Ok(raw) = serde_json::from_str::<RawHookEntry>(line) else {
+            continue;
+        };
+        let Some(ts) = raw.timestamp.as_deref().and_then(parse_timestamp_ms) else {
+            continue;
+        };
+        let blocks = raw
+            .message
+            .as_ref()
+            .and_then(|message| message.content.as_ref())
+            .and_then(|content| content.as_array());
+        match (raw.kind.as_deref(), raw.subtype.as_deref()) {
+            (Some("assistant"), _) => {
+                for block in blocks.into_iter().flatten() {
+                    if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
+                        continue;
+                    }
+                    if let (Some(id), Some(tool)) = (
+                        block.get("id").and_then(|v| v.as_str()),
+                        block.get("name").and_then(|v| v.as_str()),
+                    ) {
+                        call_at.insert(id.to_string(), activity.steps.len());
+                        activity.steps.push(Step::Call {
+                            epoch_ms: ts,
+                            id: id.to_string(),
+                            tool: tool.to_string(),
+                            result: CallResult::Pending,
+                        });
+                    }
+                }
+            }
+            (Some("user"), _) => {
+                let results: Vec<&Value> = blocks
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result"))
+                    .collect();
+                if results.is_empty() {
+                    // Decided by structure: a prompt that merely mentions a
+                    // tool result in its text is still the human's turn.
+                    if raw.is_meta != Some(true) {
+                        activity.steps.push(Step::HumanTurn);
+                    }
+                    continue;
+                }
+                // The marker names no block, so — as for friction — it is only
+                // attributed when the entry holds a single failed result.
+                let marked = raw.denial_kind.is_some()
+                    && results.iter().filter(|r| is_failed_result(r)).count() == 1;
+                for result in results {
+                    let id = result.get("tool_use_id").and_then(|v| v.as_str());
+                    let block = block_trace(ts, result);
+                    // Refused before it ran — by a hook, a rule, or the user — is
+                    // not a failure of the tool, and reaches no post-execution hook.
+                    let outcome = if block.is_some()
+                        || (marked && is_failed_result(result))
+                        || is_unmarked_denial(result)
+                    {
+                        CallResult::Denied
+                    } else if is_failed_result(result) {
+                        CallResult::Failed
+                    } else {
+                        CallResult::Succeeded
+                    };
+                    if let Some(Step::Call {
+                        result: answered, ..
+                    }) = id
+                        .and_then(|id| call_at.get(id))
+                        .and_then(|&at| activity.steps.get_mut(at))
+                    {
+                        *answered = outcome;
+                    }
+                    activity.traces.extend(block);
+                }
+            }
+            (Some("attachment"), _) => {
+                if let Some(trace) = raw
+                    .attachment
+                    .as_ref()
+                    .and_then(|a| attachment_trace(ts, a))
+                {
+                    activity.traces.push(trace);
+                }
+            }
+            (Some("system"), Some("stop_hook_summary")) => {
+                let runs: Vec<(&str, Option<i64>)> = raw
+                    .hook_infos
+                    .iter()
+                    .flatten()
+                    .filter_map(|info| {
+                        let command = info.get("command").and_then(|c| c.as_str())?;
+                        let duration = info.get("durationMs").and_then(|d| d.as_i64());
+                        Some((command, duration))
+                    })
+                    // Claude Code's own stop handling, not a configured hook.
+                    .filter(|(command, _)| *command != "callback")
+                    .collect();
+                // The summary says the stop was prevented, not by which hook: it
+                // is one hook's block only when there was one hook to do it.
+                let prevented = raw.prevented_continuation == Some(true);
+                if prevented && runs.len() != 1 {
+                    activity.traces.push(HookTrace {
+                        epoch_ms: ts,
+                        event: "Stop".to_string(),
+                        subject: None,
+                        command: None,
+                        outcome: HookOutcome::Blocked,
+                        exit_code: None,
+                        duration_ms: None,
+                        context_tokens: 0,
+                        tool_use_id: None,
+                    });
+                }
+                let outcome = if prevented && runs.len() == 1 {
+                    HookOutcome::Blocked
+                } else {
+                    HookOutcome::Ok
+                };
+                for (command, duration_ms) in runs {
+                    activity.traces.push(HookTrace {
+                        epoch_ms: ts,
+                        event: "Stop".to_string(),
+                        subject: None,
+                        command: named_command(command),
+                        outcome,
+                        exit_code: None,
+                        duration_ms,
+                        context_tokens: 0,
+                        tool_use_id: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    activity
+}
+
+/// A refusal in a transcript that predates the `toolDenialKind` marker, read
+/// from upstream's fixed wording for a rule's or the user's refusal — the same
+/// fallback `is_rule_denial` uses.
+fn is_unmarked_denial(result: &Value) -> bool {
+    const REFUSALS: [&str; 2] = [
+        "Permission for this action was denied",
+        "The user doesn't want to proceed with this tool use",
+    ];
+    is_failed_result(result)
+        && result.get("content").is_some_and(|content| {
+            let text = content.to_string();
+            REFUSALS.iter().any(|refusal| text.contains(refusal))
+        })
+}
+
+/// The text Claude Code writes ahead of a hook's own message when the hook
+/// blocked a call: `<Event>:<subject> hook error: [<command>]`.
+const BLOCK_MARKER: &str = " hook error: [";
+
+/// A block trace from a failed `tool_result`, read from upstream's fixed prefix
+/// alone — the hook's message after it is never parsed.
+fn block_trace(ts: i64, result: &Value) -> Option<HookTrace> {
+    if !is_failed_result(result) {
+        return None;
+    }
+    let text = match result.get("content")? {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|b| b.get("text").and_then(|t| t.as_str()))?
+            .to_string(),
+        _ => return None,
+    };
+    let (name, rest) = text.split_once(BLOCK_MARKER)?;
+    let (event, subject) = name.split_once(':')?;
+    if event.is_empty() || !event.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let command = rest
+        .find("]: ")
+        .or_else(|| rest.rfind(']'))
+        .map(|end| &rest[..end])?;
+    Some(HookTrace {
+        epoch_ms: ts,
+        event: event.to_string(),
+        subject: Some(subject.to_string()).filter(|s| !s.is_empty()),
+        command: named_command(command),
+        outcome: HookOutcome::Blocked,
+        exit_code: None,
+        duration_ms: None,
+        context_tokens: 0,
+        tool_use_id: result
+            .get("tool_use_id")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    })
+}
+
+/// A trace from a hook attachment (`hook_success`, `hook_non_blocking_error`,
+/// `hook_additional_context`). One whose `hookName` does not begin with its
+/// event is Claude Code's own injection, not a hook, and yields nothing.
+fn attachment_trace(ts: i64, attachment: &Value) -> Option<HookTrace> {
+    let field = |key: &str| attachment.get(key).and_then(|v| v.as_str());
+    let outcome = match field("type")? {
+        "hook_success" => HookOutcome::Ok,
+        "hook_non_blocking_error" => HookOutcome::Error,
+        "hook_additional_context" => HookOutcome::Context,
+        _ => return None,
+    };
+    let event = field("hookEvent")?;
+    let subject = match field("hookName")?.strip_prefix(event)? {
+        "" => None,
+        rest => Some(rest.strip_prefix(':')?.to_string()),
+    };
+    let context_tokens = match outcome {
+        HookOutcome::Context => attachment
+            .get("content")
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str())
+            .map(approx_tokens)
+            .sum(),
+        _ => 0,
+    };
+    Some(HookTrace {
+        epoch_ms: ts,
+        event: event.to_string(),
+        subject,
+        command: field("command").and_then(named_command),
+        outcome,
+        exit_code: attachment.get("exitCode").and_then(|v| v.as_i64()),
+        duration_ms: attachment.get("durationMs").and_then(|v| v.as_i64()),
+        context_tokens,
+        tool_use_id: field("toolUseID").map(String::from),
+    })
+}
+
+/// The command a trace names, or `None` for the anonymous placeholder Claude
+/// Code sometimes writes instead (`command hook`, `command hook 2`).
+fn named_command(command: &str) -> Option<String> {
+    let anonymous = command
+        .strip_prefix("command hook")
+        .is_some_and(|rest| rest.trim().chars().all(|ch| ch.is_ascii_digit()));
+    (!anonymous && !command.is_empty()).then(|| command.to_string())
+}
+
+/// Extract every config-file load a transcript records: each file the
+/// `instructions` attachment lists at session start, and each `nested_memory`
+/// attachment written when a touched file pulled in a conditional rule or a
+/// subdirectory `CLAUDE.md` (`docs/specs/session-format.md`). Only path,
+/// timestamp and file class are read — never the injected text.
+pub fn extract_context_loads(jsonl: &str) -> Vec<ContextLoad> {
+    let mut loads = Vec::new();
+    for line in jsonl.lines() {
+        // Cheap pre-filter: nearly every line is not a load attachment.
+        if !(line.contains("\"nested_memory\"") || line.contains("\"instructions\"")) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if record.get("type").and_then(Value::as_str) != Some("attachment") {
+            continue;
+        }
+        let Some(epoch_ms) = record
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_timestamp_ms)
+        else {
+            continue;
+        };
+        let Some(attachment) = record.get("attachment") else {
+            continue;
+        };
+        let version = record
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match attachment.get("type").and_then(Value::as_str) {
+            Some("instructions") => {
+                let files = attachment.get("files").and_then(Value::as_array);
+                for file in files.into_iter().flatten() {
+                    let Some(path) = file.get("path").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let class = if file.get("type").and_then(Value::as_str) == Some("AutoMem") {
+                        FileClass::Memory
+                    } else if is_rules_path(path) {
+                        FileClass::Rule
+                    } else {
+                        FileClass::ClaudeMd
+                    };
+                    loads.push(ContextLoad {
+                        epoch_ms,
+                        path: path.to_string(),
+                        class,
+                        trigger: LoadTrigger::Startup,
+                        version: version.clone(),
+                    });
+                }
+            }
+            Some("nested_memory") => {
+                let content = attachment.get("content");
+                let Some(path) = attachment
+                    .get("path")
+                    .or_else(|| content.and_then(|c| c.get("path")))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let is_rule = content
+                    .and_then(|c| c.get("isRule"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_globs = content
+                    .and_then(|c| c.get("globs"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|globs| !globs.is_empty());
+                let auto_memory =
+                    content.and_then(|c| c.get("type")).and_then(Value::as_str) == Some("AutoMem");
+                let class = if is_rule || has_globs {
+                    FileClass::Rule
+                } else if auto_memory {
+                    FileClass::Memory
+                } else {
+                    FileClass::ClaudeMd
+                };
+                loads.push(ContextLoad {
+                    epoch_ms,
+                    path: path.to_string(),
+                    class,
+                    trigger: LoadTrigger::OnDemand,
+                    version,
+                });
+            }
+            _ => {}
+        }
+    }
+    loads
+}
+
+/// Whether a startup-loaded file sits under a `rules` directory. The
+/// `instructions` entry does not say which files are rules, and the label only
+/// matters for a load the catalog cannot match by path.
+fn is_rules_path(path: &str) -> bool {
+    path.split(['/', '\\']).any(|segment| segment == "rules")
+}
+
+/// The outcome of every tool call that has a result, by `tool_use_id`, judged
+/// exactly as `extract_tool_errors` judges a failure so a failed Bash run and
+/// its `tool_error` row always agree on the category.
+fn result_outcomes(jsonl: &str) -> HashMap<String, (BashOutcome, String)> {
+    let mut outcomes = HashMap::new();
+    for line in jsonl.lines() {
+        if !line.contains("tool_result") {
+            continue;
+        }
+        let Ok(raw) = serde_json::from_str::<Raw>(line) else {
+            continue;
+        };
+        if raw.kind.as_deref() != Some("user") {
+            continue;
+        }
+        let Some(blocks) = raw
+            .message
+            .as_ref()
+            .and_then(|message| message.content.as_ref())
+            .and_then(|content| content.as_array())
+        else {
+            continue;
+        };
+        let failed = blocks.iter().filter(|b| is_failed_result(b)).count();
+        let denial = raw
+            .denial_kind
+            .as_deref()
+            .and_then(denial_category)
+            .filter(|_| failed == 1);
+        for block in blocks {
+            if block.get("type").and_then(|v| v.as_str()) != Some("tool_result") {
+                continue;
+            }
+            let Some(id) = block.get("tool_use_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let outcome = if is_failed_result(block) {
+                let content = block.get("content");
+                let json_text = content.map(|v| v.to_string()).unwrap_or_default();
+                BashOutcome::Failed(failure_category(content, &json_text, denial))
+            } else {
+                BashOutcome::Ok
+            };
+            let text = block.get("content").map(result_text).unwrap_or_default();
+            outcomes.insert(id.to_string(), (outcome, text));
+        }
+    }
+    outcomes
+}
+
+/// Count the main-thread tool calls — every assistant `tool_use` block, whatever
+/// the tool. This is the exposure the friction rate is measured against: the
+/// failures come from the same thread, and a session's length in calls varies
+/// far more than its count (`core::effect`).
+pub fn count_tool_calls(jsonl: &str) -> u64 {
+    jsonl
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Raw>(line).ok())
+        .filter(|raw| raw.kind.as_deref() == Some("assistant"))
+        .filter_map(|raw| {
+            let blocks = raw.message?.content?;
+            Some(
+                blocks
+                    .as_array()?
+                    .iter()
+                    .filter(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
+                    .count() as u64,
+            )
+        })
+        .sum()
 }
 
 /// Count the denials an allow rule could have prevented — the friction signal
@@ -611,7 +1234,10 @@ pub struct SubagentSidecar {
     pub parent_agent_id: Option<String>,
     #[serde(rename = "spawnDepth")]
     pub spawn_depth: Option<u32>,
-    pub model: Option<String>,
+    /// The model the spawning call asked for, as written — not the model the
+    /// run used, which only its own transcript records.
+    #[serde(rename = "model")]
+    pub requested_model: Option<String>,
 }
 
 /// Parse a subagent sidecar's JSON. `None` when the text is not readable JSON —
@@ -657,7 +1283,7 @@ fn parse_timestamp_ms(timestamp: &str) -> Option<i64> {
 /// is a tool-path skill invocation, the Agent tool is a subagent spawn, and any
 /// other named tool is a `ToolUse` (the core decides which are MCP). Returns
 /// `None` for non-`tool_use` blocks.
-fn tool_use_kind(block: &Value) -> Option<RecordKind> {
+fn tool_use_kind(block: &Value, caller_model: Option<&str>) -> Option<RecordKind> {
     if block.get("type")?.as_str()? != "tool_use" {
         return None;
     }
@@ -671,11 +1297,8 @@ fn tool_use_kind(block: &Value) -> Option<RecordKind> {
             })
         }
         "Agent" => {
-            let agent = block
-                .get("input")?
-                .get("subagent_type")?
-                .as_str()?
-                .to_string();
+            let input = block.get("input")?;
+            let agent = input.get("subagent_type")?.as_str()?.to_string();
             // The spawning turn's prompt id is threaded in by parse_session; the
             // Agent record itself does not carry it. The block's own id does
             // identify this call, and the spawned transcript names it back.
@@ -683,6 +1306,14 @@ fn tool_use_kind(block: &Value) -> Option<RecordKind> {
                 agent,
                 tool_use_id: block.get("id").and_then(|id| id.as_str()).map(String::from),
                 prompt_id: None,
+                requested_model: input
+                    .get("model")
+                    .and_then(|model| model.as_str())
+                    .filter(|model| !model.is_empty())
+                    .map(String::from),
+                caller_model: caller_model
+                    .filter(|model| *model != SYNTHETIC_MODEL)
+                    .map(String::from),
             })
         }
         tool => Some(RecordKind::ToolUse {
@@ -706,6 +1337,45 @@ fn extract_command_name(content: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::core::span::extract_spans;
+
+    #[test]
+    fn a_line_with_invalid_utf8_is_decoded_lossily_and_counted() {
+        // A synthetic line cut mid multi-byte character (`e5 a0` is the head of
+        // a 3-byte sequence), as a truncated `api-request-blob` line can be.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            br#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":"<command-name>/git-commit</command-name>"}}"#,
+        );
+        bytes.push(b'\n');
+        bytes.extend_from_slice(br#"{"type":"api-request-blob","blob":""#);
+        bytes.extend_from_slice(&[0xe5, 0xa0]);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(
+            br#"{"type":"user","timestamp":"2026-01-01T00:00:05.000Z","message":{"content":"thanks"}}"#,
+        );
+
+        let decoded = decode_transcript(&bytes);
+
+        assert_eq!(decoded.invalid_lines, 1);
+        assert_eq!(decoded.byte_len, bytes.len());
+        let stamps: Vec<i64> = parse_session(&decoded.text)
+            .iter()
+            .map(|r| r.timestamp_ms)
+            .collect();
+        assert_eq!(stamps.first(), Some(&1_767_225_600_000));
+        assert_eq!(stamps.last(), Some(&1_767_225_605_000));
+    }
+
+    #[test]
+    fn a_valid_transcript_decodes_unchanged_with_no_invalid_lines() {
+        let text = "{\"type\":\"user\"}\n{\"content\":\"日本語\"}\n";
+
+        let decoded = decode_transcript(text.as_bytes());
+
+        assert_eq!(decoded.text, text);
+        assert_eq!(decoded.invalid_lines, 0);
+        assert_eq!(decoded.byte_len, text.len());
+    }
 
     #[test]
     fn parses_a_slash_invocation_with_its_assistant_cost() {
@@ -890,6 +1560,84 @@ mod tests {
         assert_eq!(events[1].id, "cli.rs");
         // The full path still distinguishes them for thrash detection.
         assert_eq!(events[0].path.as_deref(), Some(r"C:\example\repo\cli.rs"));
+    }
+
+    #[test]
+    fn a_bash_work_event_carries_the_command_its_outcome_and_the_sandbox_flag() {
+        let jsonl = concat!(
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"rm /tmp/example/x"}}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":true,"content":"rm: /tmp/example/x: Operation not permitted"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02.000Z","message":{"content":[{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"rm /tmp/example/x","dangerouslyDisableSandbox":true}}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":""}]}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:04.000Z","message":{"content":[{"type":"tool_use","id":"toolu_3","name":"Bash","input":{"command":"ls"}}]}}"#,
+        );
+        let runs: Vec<BashRun> = extract_work_events(jsonl)
+            .into_iter()
+            .filter_map(|e| e.bash)
+            .collect();
+        assert_eq!(
+            runs,
+            vec![
+                BashRun {
+                    command: "rm /tmp/example/x".to_string(),
+                    outcome: Some(BashOutcome::Failed(ErrorCategory::SandboxWrite)),
+                    unsandboxed: false,
+                    output: "rm: /tmp/example/x: Operation not permitted".to_string(),
+                },
+                BashRun {
+                    command: "rm /tmp/example/x".to_string(),
+                    outcome: Some(BashOutcome::Ok),
+                    unsandboxed: true,
+                    output: String::new(),
+                },
+                // The transcript ended before the result: unknown, not a pass.
+                BashRun {
+                    command: "ls".to_string(),
+                    outcome: None,
+                    unsandboxed: false,
+                    output: String::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_background_run_has_no_outcome_yet() {
+        // The result only says the command started; how it ended is unknown.
+        let jsonl = concat!(
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test","run_in_background":true}}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"Command running in background with ID: abc123."}]}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02.000Z","message":{"content":[{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"cargo test"}}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T00:10:00.000Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"Command did not finish within its 600s timeout and was moved to the background (ID: def456)."}]}}"#,
+        );
+        let outcomes: Vec<Option<BashOutcome>> = extract_work_events(jsonl)
+            .into_iter()
+            .filter_map(|e| e.bash.map(|run| run.outcome))
+            .collect();
+        assert_eq!(outcomes, vec![None, None]);
+    }
+
+    #[test]
+    fn a_sandbox_violations_block_classifies_a_network_refusal_structurally() {
+        // The command's own output reads like a missing path; the harness's
+        // block says what actually happened.
+        let jsonl = r#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":[{"type":"tool_result","is_error":true,"content":"Exit code 1\nerror: No such file\n<sandbox_violations>\ndeny network-outbound example.invalid:443 (not allowed)\n</sandbox_violations>"}]}}"#;
+        let errors = extract_tool_errors(jsonl);
+        assert_eq!(errors[0].category, ErrorCategory::SandboxNetwork);
+    }
+
+    #[test]
+    fn a_sandbox_violations_block_naming_a_file_operation_is_a_sandbox_write() {
+        let jsonl = r#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":[{"type":"tool_result","is_error":true,"content":"Exit code 1\n<sandbox_violations>\ndeny file-write-create /tmp/example/y\n</sandbox_violations>"}]}}"#;
+        let errors = extract_tool_errors(jsonl);
+        assert_eq!(errors[0].category, ErrorCategory::SandboxWrite);
     }
 
     #[test]
@@ -1101,6 +1849,7 @@ mod tests {
             agent,
             tool_use_id,
             prompt_id,
+            ..
         } = &records[0].kind
         else {
             panic!("expected an agent spawn, got {:?}", records[0].kind);
@@ -1108,6 +1857,63 @@ mod tests {
         assert_eq!(agent, "Explore");
         assert_eq!(tool_use_id.as_deref(), Some("toolu_1"));
         assert_eq!(prompt_id.as_deref(), Some("p1"));
+    }
+
+    fn spawn_models(jsonl: &str) -> (Option<String>, Option<String>) {
+        let records = parse_session(jsonl);
+        let Some(RecordKind::AgentSpawn {
+            requested_model,
+            caller_model,
+            ..
+        }) = records.into_iter().map(|record| record.kind).next()
+        else {
+            panic!("expected an agent spawn first");
+        };
+        (requested_model, caller_model)
+    }
+
+    #[test]
+    fn an_agent_spawn_carries_the_model_its_call_requested_and_the_callers_model() {
+        let jsonl = r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","message":{"model":"claude-big-1","content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{"subagent_type":"Explore","model":"sonnet"}}]}}"#;
+        assert_eq!(
+            spawn_models(jsonl),
+            (Some("sonnet".into()), Some("claude-big-1".into()))
+        );
+    }
+
+    #[test]
+    fn an_agent_spawn_naming_no_model_requests_none() {
+        let jsonl = r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","message":{"model":"claude-big-1","content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{"subagent_type":"Explore"}}]}}"#;
+        assert_eq!(spawn_models(jsonl), (None, Some("claude-big-1".into())));
+    }
+
+    #[test]
+    fn a_synthetic_caller_model_is_no_caller_model() {
+        let jsonl = r#"{"type":"assistant","timestamp":"2026-01-01T00:00:00.000Z","message":{"model":"<synthetic>","content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{"subagent_type":"Explore"}}]}}"#;
+        assert_eq!(spawn_models(jsonl), (None, None));
+    }
+
+    #[test]
+    fn prompt_tokens_count_each_response_once() {
+        // Two lines of one response repeat its usage; a second response adds its own.
+        let jsonl = [
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","message":{"id":"msg_a","usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":5,"output_tokens":1}}}"#,
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02.000Z","message":{"id":"msg_a","usage":{"input_tokens":10,"cache_read_input_tokens":90,"cache_creation_input_tokens":5,"output_tokens":9}}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":{"content":"next"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:04.000Z","message":{"id":"msg_b","usage":{"input_tokens":1,"cache_read_input_tokens":200,"output_tokens":3}}}"#,
+        ]
+        .join("\n");
+        assert_eq!(prompt_tokens(&jsonl), 105 + 201);
+    }
+
+    #[test]
+    fn prompt_tokens_without_a_response_id_count_every_line() {
+        let jsonl = [
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","message":{"usage":{"input_tokens":10}}}"#,
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02.000Z","message":{"usage":{"input_tokens":20}}}"#,
+        ]
+        .join("\n");
+        assert_eq!(prompt_tokens(&jsonl), 30);
     }
 
     #[test]
@@ -1120,7 +1926,7 @@ mod tests {
                 tool_use_id: Some("toolu_1".into()),
                 parent_agent_id: Some("a1".into()),
                 spawn_depth: Some(2),
-                model: Some("sonnet".into()),
+                requested_model: Some("sonnet".into()),
             })
         );
     }
@@ -1167,5 +1973,351 @@ mod tests {
             errors[0].excerpt,
             "String to replace not found in /tmp/example/bar.rs"
         );
+    }
+
+    /// A synthetic main-thread session exercising every hook trace shape.
+    fn hook_session() -> String {
+        [
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":"run it"}}"#,
+            r#"{"type":"attachment","timestamp":"2026-01-01T00:00:00.100Z","attachment":{"type":"hook_additional_context","hookName":"UserPromptSubmit","hookEvent":"UserPromptSubmit","toolUseID":"hook-1","content":["twelve chars"]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sed -i x"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01.500Z","toolDenialKind":"permission-rule","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"PreToolUse:Bash hook error: [/tmp/example/guard.sh]: use perl instead"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:02.000Z","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"/tmp/example/a"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:02.500Z","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}"#,
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:03.000Z","message":{"content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"perl -pi x"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:03.500Z","message":{"content":[{"type":"tool_result","tool_use_id":"t3","content":"done"}]}}"#,
+            r#"{"type":"attachment","timestamp":"2026-01-01T00:00:03.600Z","attachment":{"type":"hook_non_blocking_error","hookName":"PostToolUse:Write","hookEvent":"PostToolUse","toolUseID":"t3","command":"command hook","exitCode":127,"durationMs":42,"stdout":"","stderr":"not found"}}"#,
+            r#"{"type":"attachment","timestamp":"2026-01-01T00:00:03.700Z","attachment":{"type":"hook_additional_context","hookName":"tool.call","hookEvent":"PostToolUse","toolUseID":"t3","content":["internal"]}}"#,
+            r#"{"type":"system","subtype":"stop_hook_summary","timestamp":"2026-01-01T00:00:04.000Z","hookCount":2,"hookInfos":[{"command":"/tmp/example/notify","durationMs":15},{"command":"callback"}],"preventedContinuation":false}"#,
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn a_block_is_read_from_the_hook_error_prefix() {
+        let activity = extract_hook_activity(&hook_session());
+        let block = activity
+            .traces
+            .iter()
+            .find(|t| t.outcome == HookOutcome::Blocked)
+            .unwrap();
+        assert_eq!(block.event, "PreToolUse");
+        assert_eq!(block.subject.as_deref(), Some("Bash"));
+        assert_eq!(block.command.as_deref(), Some("/tmp/example/guard.sh"));
+        assert_eq!(block.tool_use_id.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn a_non_blocking_error_keeps_its_exit_and_duration_but_not_a_placeholder_command() {
+        let activity = extract_hook_activity(&hook_session());
+        let error = activity
+            .traces
+            .iter()
+            .find(|t| t.outcome == HookOutcome::Error)
+            .unwrap();
+        assert_eq!(error.subject.as_deref(), Some("Write"));
+        assert_eq!(error.command, None);
+        assert_eq!(error.exit_code, Some(127));
+        assert_eq!(error.duration_ms, Some(42));
+    }
+
+    #[test]
+    fn injected_context_is_weighed_and_internal_injections_are_skipped() {
+        let activity = extract_hook_activity(&hook_session());
+        let contexts: Vec<_> = activity
+            .traces
+            .iter()
+            .filter(|t| t.outcome == HookOutcome::Context)
+            .collect();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].event, "UserPromptSubmit");
+        assert_eq!(contexts[0].subject, None);
+        assert_eq!(contexts[0].context_tokens, 3); // "twelve chars" = 12 chars
+    }
+
+    #[test]
+    fn a_stop_summary_yields_one_run_per_user_hook() {
+        let activity = extract_hook_activity(&hook_session());
+        let stops: Vec<_> = activity
+            .traces
+            .iter()
+            .filter(|t| t.event == "Stop")
+            .collect();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].command.as_deref(), Some("/tmp/example/notify"));
+        assert_eq!(stops[0].outcome, HookOutcome::Ok);
+        assert_eq!(stops[0].duration_ms, Some(15));
+    }
+
+    const EPOCH_T1: i64 = 1_767_225_601_000;
+    const EPOCH_T2: i64 = 1_767_225_602_000;
+    const EPOCH_T3: i64 = 1_767_225_603_000;
+
+    #[test]
+    fn the_steps_record_calls_their_failure_and_human_turns_in_order() {
+        let activity = extract_hook_activity(&hook_session());
+        assert_eq!(
+            activity.steps,
+            [
+                Step::HumanTurn,
+                Step::Call {
+                    epoch_ms: EPOCH_T1,
+                    id: "t1".into(),
+                    tool: "Bash".into(),
+                    result: CallResult::Denied
+                },
+                Step::Call {
+                    epoch_ms: EPOCH_T2,
+                    id: "t2".into(),
+                    tool: "Read".into(),
+                    result: CallResult::Succeeded
+                },
+                Step::Call {
+                    epoch_ms: EPOCH_T3,
+                    id: "t3".into(),
+                    tool: "Bash".into(),
+                    result: CallResult::Succeeded
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_without_a_result_yet_is_pending() {
+        let jsonl = r#"{"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 60"}}]}}"#;
+        let activity = extract_hook_activity(jsonl);
+        assert_eq!(
+            activity.steps,
+            [Step::Call {
+                epoch_ms: EPOCH_T1,
+                id: "t1".into(),
+                tool: "Bash".into(),
+                result: CallResult::Pending,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_prevented_stop_with_several_hooks_blames_none_of_them() {
+        let jsonl = r#"{"type":"system","subtype":"stop_hook_summary","timestamp":"2026-01-01T00:00:04.000Z","hookInfos":[{"command":"/tmp/example/a"},{"command":"/tmp/example/b"}],"preventedContinuation":true}"#;
+        let traces = extract_hook_activity(jsonl).traces;
+        let blocked: Vec<_> = traces
+            .iter()
+            .filter(|t| t.outcome == HookOutcome::Blocked)
+            .collect();
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].command, None);
+        assert_eq!(
+            traces
+                .iter()
+                .filter(|t| t.outcome == HookOutcome::Ok)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_prevented_stop_with_one_hook_is_that_hooks_block() {
+        let jsonl = r#"{"type":"system","subtype":"stop_hook_summary","timestamp":"2026-01-01T00:00:04.000Z","hookInfos":[{"command":"/tmp/example/a"},{"command":"callback"}],"preventedContinuation":true}"#;
+        let traces = extract_hook_activity(jsonl).traces;
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].outcome, HookOutcome::Blocked);
+        assert_eq!(traces[0].command.as_deref(), Some("/tmp/example/a"));
+    }
+
+    #[test]
+    fn an_unmarked_refusal_is_a_denial_not_a_failure() {
+        let jsonl = [
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"rm x"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01.500Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"Permission for this action was denied."}]}}"#,
+        ]
+        .join("\n");
+        let steps = extract_hook_activity(&jsonl).steps;
+        assert!(matches!(
+            steps[0],
+            Step::Call {
+                result: CallResult::Denied,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_prompt_that_mentions_tool_result_is_still_a_human_turn() {
+        let jsonl = r#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":"explain tool_result instead"}}"#;
+        assert_eq!(extract_hook_activity(jsonl).steps, [Step::HumanTurn]);
+    }
+    #[test]
+    fn a_denial_marker_is_not_spread_onto_a_successful_result_beside_it() {
+        let jsonl = [
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"a"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"/tmp/example/b"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01.500Z","toolDenialKind":"permission-rule","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"refused"},{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}"#,
+        ]
+        .join("\n");
+        let results: Vec<CallResult> = extract_hook_activity(&jsonl)
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Call { result, .. } => Some(*result),
+                Step::HumanTurn => None,
+            })
+            .collect();
+        assert_eq!(results, [CallResult::Denied, CallResult::Succeeded]);
+    }
+    fn attachment(timestamp: &str, attachment: serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "attachment",
+            "timestamp": timestamp,
+            "sessionId": "s-1",
+            "attachment": attachment,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn startup_instructions_yield_one_load_per_file() {
+        let line = attachment(
+            "2026-01-01T00:00:00.000Z",
+            serde_json::json!({"type": "instructions", "files": [
+                {"path": "/tmp/example/home/.claude/CLAUDE.md", "type": "User", "content": "x"},
+                {"path": "/tmp/example/home/.claude/rules/style.md", "type": "User", "content": "x"},
+            ]}),
+        );
+        let loads = extract_context_loads(&line);
+        assert_eq!(
+            loads,
+            vec![
+                ContextLoad {
+                    epoch_ms: 1_767_225_600_000,
+                    path: "/tmp/example/home/.claude/CLAUDE.md".to_string(),
+                    class: FileClass::ClaudeMd,
+                    trigger: LoadTrigger::Startup,
+                    version: None,
+                },
+                ContextLoad {
+                    epoch_ms: 1_767_225_600_000,
+                    path: "/tmp/example/home/.claude/rules/style.md".to_string(),
+                    class: FileClass::Rule,
+                    trigger: LoadTrigger::Startup,
+                    version: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_memory_in_startup_instructions_is_memory() {
+        let line = attachment(
+            "2026-01-01T00:00:00.000Z",
+            serde_json::json!({"type": "instructions", "files": [
+                {"path": "/tmp/example/memory/MEMORY.md", "type": "AutoMem"},
+            ]}),
+        );
+        assert_eq!(extract_context_loads(&line)[0].class, FileClass::Memory);
+    }
+
+    #[test]
+    fn a_nested_memory_rule_is_an_on_demand_rule_load() {
+        let line = attachment(
+            "2026-01-01T00:00:01.000Z",
+            serde_json::json!({"type": "nested_memory", "path": "/tmp/example/repo/.claude/rules/rust.md",
+                "content": {"type": "Project", "isRule": true, "globs": ["**/*.rs"], "content": "x"}}),
+        );
+        assert_eq!(
+            extract_context_loads(&line),
+            vec![ContextLoad {
+                epoch_ms: 1_767_225_601_000,
+                path: "/tmp/example/repo/.claude/rules/rust.md".to_string(),
+                class: FileClass::Rule,
+                trigger: LoadTrigger::OnDemand,
+                version: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_nested_memory_rule_without_is_rule_is_recognised_by_its_globs() {
+        let line = attachment(
+            "2026-01-01T00:00:01.000Z",
+            serde_json::json!({"type": "nested_memory", "path": "/tmp/example/rules/ts.md",
+                "content": {"type": "User", "globs": ["**/*.ts"]}}),
+        );
+        assert_eq!(extract_context_loads(&line)[0].class, FileClass::Rule);
+    }
+
+    #[test]
+    fn a_nested_claude_md_is_an_on_demand_claude_md_load() {
+        let line = attachment(
+            "2026-01-01T00:00:01.000Z",
+            serde_json::json!({"type": "nested_memory", "path": "/tmp/example/repo/sub/CLAUDE.md",
+                "content": {"type": "Project"}}),
+        );
+        let loads = extract_context_loads(&line);
+        assert_eq!(loads[0].class, FileClass::ClaudeMd);
+        assert_eq!(loads[0].trigger, LoadTrigger::OnDemand);
+    }
+
+    #[test]
+    fn a_nested_memory_falls_back_to_its_content_path() {
+        let line = attachment(
+            "2026-01-01T00:00:01.000Z",
+            serde_json::json!({"type": "nested_memory",
+                "content": {"path": "/tmp/example/rules/go.md", "globs": ["**/*.go"]}}),
+        );
+        assert_eq!(
+            extract_context_loads(&line)[0].path,
+            "/tmp/example/rules/go.md"
+        );
+    }
+
+    #[test]
+    fn other_attachments_and_records_yield_no_loads() {
+        let text = [
+            attachment(
+                "2026-01-01T00:00:00.000Z",
+                serde_json::json!({"type": "skill_listing", "content": "x"}),
+            ),
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":"nested_memory instructions"}}"#.to_string(),
+            attachment(
+                "2026-01-01T00:00:00.000Z",
+                serde_json::json!({"type": "nested_memory", "content": {}}),
+            ),
+        ]
+        .join("\n");
+        assert!(extract_context_loads(&text).is_empty());
+    }
+
+    #[test]
+    fn a_load_carries_the_version_that_wrote_it() {
+        let line = serde_json::json!({"type": "attachment", "version": "2.1.302",
+            "timestamp": "2026-01-01T00:00:01.000Z",
+            "attachment": {"type": "nested_memory", "path": "/tmp/example/rules/go.md"}})
+        .to_string();
+        assert_eq!(
+            extract_context_loads(&line)[0].version.as_deref(),
+            Some("2.1.302")
+        );
+    }
+
+    #[test]
+    fn a_load_without_a_timestamp_is_skipped() {
+        let line = serde_json::json!({"type": "attachment", "attachment": {
+            "type": "nested_memory", "path": "/tmp/example/rules/go.md"}})
+        .to_string();
+        assert!(extract_context_loads(&line).is_empty());
+    }
+
+    #[test]
+    fn counts_every_tool_call_once_whatever_the_tool() {
+        // One response split across two records, each holding its own block,
+        // plus a user record whose tool_result must not count as a call.
+        let jsonl = [
+            r#"{"type":"assistant","message":{"id":"msg_a","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]}}"#,
+            r#"{"type":"assistant","message":{"id":"msg_a","content":[{"type":"text","text":"x"},{"type":"tool_use","id":"t2","name":"mcp__x__y","input":{}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#,
+            r#"not json"#,
+        ]
+        .join("\n");
+        assert_eq!(count_tool_calls(&jsonl), 2);
     }
 }

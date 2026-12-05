@@ -24,6 +24,28 @@ was deleted since its sessions ran simply contributes no project surfaces.
 variable names a non-empty path, because Claude Code relocates the whole tree
 under it (`claude_config_dir` in `config.rs`); an empty value is treated as unset.
 
+A session started in the home directory has `$HOME` as its project root, and
+`$HOME/.claude` is then the global config root itself. Reading it again as that
+project's `<project>/.claude` would catalogue every global skill, rule and agent
+a second time as a project row, which shadows the global row for that project's
+sessions (`storage.md`): usage splits across two copies of one file and both
+come out looking unused. So `read_project_surfaces` skips a project's `.claude`
+when it resolves to the same directory as `~/.claude` — compared after
+resolving symlinks and path separators, so `$CLAUDE_CONFIG_DIR` pointing at it,
+or a symlinked `~/.claude`, counts as the same root, while a `$CLAUDE_CONFIG_DIR`
+elsewhere leaves `$HOME/.claude` an ordinary project directory, as it is to
+Claude Code. The project itself stays: its sessions are real and still route
+usage, they just resolve to the global rows. The in-repo files outside `.claude`
+are still read, since they are not global config: `$HOME/CLAUDE.md` is a
+distinct file Claude Code loads in addition to `~/.claude/CLAUDE.md`, and
+`$HOME/.mcp.json` is a project MCP file. What the global `CLAUDE.md` already
+weighs — the file itself and everything it imports — is not counted again
+under any project, whether the project reaches it through a symlinked
+top-level `CLAUDE.md` or through an import of its own. Such a file's imports
+are still followed from the project, though, since a relative import resolves
+against the path it was reached by and can lead to a file the global side never
+reads.
+
 | Surface kind | Global | Project-local |
 | --- | --- | --- |
 | `skill` | `~/.claude/skills/<name>/SKILL.md` (+ plugin skills) | `<project>/.claude/skills/<name>/SKILL.md` |
@@ -65,6 +87,28 @@ winning.
 
 `settings.json` carries two surface kinds at once: `permissions` (allow/deny) and
 `hooks` (matcher → command); the adapter splits one file into several surfaces.
+
+Hooks are read from `~/.claude/settings.json` and, per project, from
+`.claude/settings.json` and `.claude/settings.local.json` (`read_hook_surfaces`).
+A project settings file resolving to the global `settings.json` is excluded
+to avoid duplicate hook definitions; a distinct `settings.local.json` remains
+project configuration.
+The shape is `hooks.<Event>[].{matcher, hooks[].{type, command}}`; every entry
+of `hooks[]` is one surface, so two commands under one matcher are two hooks.
+Its id is `<Event>[<matcher>] <command>` (`core::hook::HookDef::id`) — an
+absent matcher is written `*`, and an entry with no `command` (a `prompt` or
+`http` hook) is named by its type and what it runs, `(prompt) <prompt text>` —
+whitespace-collapsed, and past 80 characters cut and suffixed with a hash of the
+whole text — so two of them in one place stay two surfaces. The hash need not
+survive a release: ids are rebuilt from config on every analyze and nothing
+stored is keyed by them. Event, matcher and command together are the
+identity because each alone repeats: one script is commonly wired to several
+events, and one matcher to several scripts. The same hook declared in both a
+project's shared and local settings is one surface. A hook injects no text of
+its own at startup, so its static cost is unknown and its startup cost zero, and
+its load mode is `on_demand` (paid when it fires — `events.md` "Hook runs").
+Hooks a plugin or a `--settings` wrapper adds are not read; they surface as
+orphaned usage when they leave traces (`surfaces.md`).
 MCP servers are **not** in `settings.json` — they live in a separate `mcp.json`
 (verified: `~/.claude/settings.json` has no `mcpServers` key; `~/.claude/mcp.json`
 holds them). If a future Claude Code version also accepts inline `mcpServers` in
@@ -141,20 +185,28 @@ any other surface; when it is not, the surface is recorded with an unknown
 static cost and the report flags it rather than reporting a false zero. The
 runtime side is unaffected — MCP `tool_use` still shows up in `events`.
 
-**Investigated and found unmeasurable from local data (the honest limit).** None
-of the would-be sources exist: `mcp.json` holds only launch config
-(`command`/`args`), no schema; there is no on-disk cache of advertised tool
-definitions (`mcp-needs-auth-cache.json` is auth state only); the transcript
-exposes only the tools that were *used*, so a server's full tool count is unknown
-and an *unused* server — exactly the one worth flagging — yields no signal at
-all. A differential (baseline with vs without a server) is also unavailable
-because every project shares the global `mcp.json`. A "tool count × average
-schema size" estimate would therefore be a fabrication for the cases that matter,
-so the tool does **not** invent one. The honest substitutes it does provide:
-per-server **call frequency** (`inventory` / `waste` — a used vs dead-weight
-signal), and the **residual** in `overhead` (an upper bound on system + built-in
-tools + all MCP schemas combined). Isolating one server's cost would need runtime
-schema access this tool does not have.
+**Unmeasurable from config, measurable from the request shape.** No config-side
+source exists: `mcp.json` holds only launch config (`command`/`args`), no
+schema; there is no on-disk cache of advertised tool definitions
+(`mcp-needs-auth-cache.json` is auth state only). So the config adapter still
+records `mcp_server` / `mcp_tool` with an unknown static cost — it never invents a
+"tool count × average schema size" figure.
+
+Transcripts from releases that record the request shape (`session-format.md`)
+close the gap from the usage side instead: every tool the server advertised
+reaches the transcript, eager ones as full definitions in the shape and deferred
+ones as a line in the deferred listing, plus the server's instructions block.
+The transcript adapter weighs those with the same estimator as config text
+(`approx_tokens`), and a server's **measured startup cost** is the sum over the
+latest session that saw it (`Store::measured_mcp_startup`): eager definitions +
+listing lines + instructions. Only a session whose startup shape was recorded counts, since
+without it the eager definitions are unknown rather than zero. Where that measurement exists it stands in for
+the unknown `startup_tokens` of the server's catalog row in the effective
+catalog (`inventory`, `waste`) — a project-scoped row reads only its own
+project's sessions, since two projects may configure one server name with
+different tools, and a global row reads the latest session anywhere — so the server ranks among measured always-on
+costs instead of as "schema?"; a server never seen in a recorded shape — an
+older transcript tree, or a server that never connected — stays unknown.
 
 ## Frontmatter the adapter reads
 
@@ -167,7 +219,59 @@ schema access this tool does not have.
   Presence of `paths:` sets the load mode to path-conditional; its absence means
   the rule is always loaded. `description:` is frequently absent on real rules —
   read it defensively, do not rely on it.
-- `agent`: `name`, `description` (weighed like a skill's), `tools`, `model`.
+- `agent`: `name`, `description` (weighed like a skill's), `tools`, and the
+  keys that change what a run of it costs, kept as surface attributes
+  (`surfaces.md`): `model` (the tier it runs on unless the call overrides it),
+  `omitClaudeMd` (its runs start without the `CLAUDE.md` context — a smaller
+  floor; Claude Code 2.1.271+), `autoCompactWindow` (when its context compacts;
+  2.1.296+) and `experimental.cacheTtl` (its prompt-cache lifetime; 2.1.248+).
+  Each is read as a plain scalar and kept verbatim; an absent key is simply not
+  recorded, so an older definition carries no attributes rather than defaults.
+- any markdown surface: `cclens-targets:` — the friction categories
+  (`core::friction` labels, e.g. `edit-precondition`) the surface was written to
+  reduce, as an inline `[a, b]` list, a block list, or a single scalar. This key
+  is cclens's own, not Claude Code's; it is namespaced so it can never collide
+  with a key Claude Code later gives meaning to. It turns the before/after
+  comparison from "every category around the date" into a verdict on the
+  declared ones (`surfaces.md` "Before / after a config change").
+
+### Change dates
+
+The before/after comparison needs when each compared surface (skill, rule,
+`CLAUDE.md`) last changed. An `mcp_server` has no date of its own: its
+`mcp.json` is shared by every server in it, so its date would belong to all of
+them at once. An `agent` is dated by nothing either, for a different reason:
+it acts in its own subagent transcript, and the failures the comparison reads
+are the main thread's — a rate that could neither credit nor blame it.
+
+The file's **mtime is not that date**. Config under `~/.claude` is routinely a
+symlink chain into a dotfiles checkout (often through a Nix store, whose files
+carry epoch-1 mtimes), and a checkout, rebase, or copy rewrites mtimes without
+changing content — observed on a real tree, a rule's mtime trailed its commit by
+two days. So the adapter canonicalizes the path first, then asks git:
+
+1. `git log --follow -p -- <file>` in the file's real directory. The newest
+   commit's author time is the **last change**, the oldest commit's the
+   **introduction** (`--follow` keeps a rename from reading as a new file).
+   Author time, because that is when the user wrote the text in place;
+   committer time moves on every rebase. The commits are taken in history
+   order, not by the largest and smallest time: a cherry-pick keeps its
+   original author time, so the latest commit can carry an earlier time than
+   one before it.
+2. A commit whose diff only adds, edits or removes the `cclens-targets:`
+   declaration — the key, its list items, and the frontmatter fences and blank
+   lines around it — is **not** a change. The declaration is metadata about the
+   rule, and counting it would make declaring a rule erase its own
+   before-window: the boundary would jump to the day the user wrote the key.
+3. When the file has uncommitted modifications beyond the declaration
+   (`git diff HEAD`, filtered the same way), the installed text is newer than
+   any commit, so the last change is the mtime and the provenance says
+   `uncommitted`.
+4. Outside a repository, or untracked, both dates fall back to the mtime, with
+   provenance `mtime` so a report can flag the weaker evidence.
+
+This is the only place cclens runs a subprocess during `analyze`; it lives in
+the adapter (`adapter::history`) and the core sees plain epochs.
 
 Parsing is defensive: unknown frontmatter keys are ignored, missing optional
 keys tolerated. A surface the adapter cannot fully parse is still catalogued
@@ -182,6 +286,17 @@ Each surface has a stable `(kind, id)` — e.g. `(skill, git-commit)`,
 (`surfaces.md`) is a key match. The adapter is responsible for deriving the same
 id from both sides: the `skill` surface id from the directory/`name`, and the
 matching event id from the invoked skill name in the transcript.
+
+Rules and `CLAUDE.md` files are also identified by **where they are**, because
+their usage signal (`context_load`, `events.md`) names a loaded file, and Claude
+Code records it with symlinks resolved. The catalog records each surface's
+`config_path` as found under the config root and, beside it, its
+`resolved_path` — the same file canonicalized. The two differ exactly when the
+config is symlinked (a `~/.claude/rules` link into a dotfiles checkout, or a
+`$CLAUDE_CONFIG_DIR` reached through a link), which is when a string match on
+`config_path` would silently miss every load. A path that cannot be
+canonicalized (gone since it was read) keeps no resolved path, and joins
+nothing rather than a guess.
 
 A surface can exist at both global and project scope under one `(kind, id)`. The
 catalog stores both rows (keyed with `scope`), but the join resolves to the

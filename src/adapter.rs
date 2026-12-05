@@ -9,9 +9,12 @@ pub mod config;
 pub mod config_multi;
 pub mod devin;
 pub mod gemini;
+pub mod history;
 pub mod multi;
 pub mod opencode;
 pub mod pi;
+pub mod prompt_cache;
+pub mod request_shape;
 pub mod transcript;
 
 pub mod antigravity;
