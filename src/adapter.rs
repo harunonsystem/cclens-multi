@@ -8,7 +8,10 @@ pub mod codex;
 pub mod config;
 pub mod config_multi;
 pub mod devin;
+pub mod gemini;
 pub mod multi;
 pub mod opencode;
 pub mod pi;
 pub mod transcript;
+
+pub mod antigravity;

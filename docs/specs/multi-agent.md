@@ -45,6 +45,32 @@ text similarity. Indexing all messages before classification makes it independen
 of insertion order. OpenCode output excludes reasoning in its source format;
 normalization adds it once. See the upstream [session implementation](https://github.com/anomalyco/opencode/blob/dev/packages/opencode/src/session/session.ts).
 
+Gemini CLI (`--agent gemini`, `--gemini PATH`) reads `session-*.json` and
+`session-*.jsonl` below `~/.gemini/tmp`, or a supplied single file. It uses
+session/message IDs and preserves observed usage across JSONL rewinds; metadata
+checkpoints and copied message IDs do not add usage again. Input includes cached
+input; candidates plus thought tokens are output. Missing counters stay unknown.
+See the [upstream recording types](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingTypes.ts).
+
+Antigravity (`--agent antigravity`, `--antigravity PATH`) reads local SQLite
+conversation databases under `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations`.
+A supplied directory or single database overrides discovery. A read-only SQLite
+snapshot includes committed WAL changes; raw trajectory/step/generation metadata
+participates in the change fingerprint. Only usage fields in Cortex protobuf
+metadata are extracted (see `src/adapter/antigravity.rs` for the observed wire
+schema). Response IDs deduplicate copied generations; without them the trajectory
+ID and generation index identify an event. Timestamps use the earliest referenced
+step creation time; absent times remain unknown. Input adds fresh, cache read and
+cache write counters once; output already includes thinking. Omitted proto3 scalar
+counters are zero only inside a recognized usage message. Missing usage messages
+and malformed protobuf produce coverage warnings. Retry-only usage is not inferred.
+
+Both new adapters currently support usage only: project attribution, prompt/tool
+outcomes, config inventory and monetary cost are unavailable. Empty failure or
+inventory results do not prove absence of failures or settings. Logged tokens do
+not establish subscription quota weight or money paid. Session text, system
+prompts and tool schemas are never retained in the normalized store.
+
 Reports default to 50 rows, flag truncation, accept a maximum limit of 10,000,
 and emit one JSON object. Date boundaries use UTC, with inclusive since and
 exclusive until. `analyze --dry-run` does not create a DB; `--frozen` opens it
@@ -57,7 +83,7 @@ doctor's separate per-kind queries. Usage sums remain checked unsigned sums with
 coverage; overflowing sums are NULL. Edit-burst detection still needs the matching
 edit timeline. Row limits bound output, not the events needed for exact totals.
 
-Input JSONL files, ATIF JSON files, and the OpenCode database are opened read-only. Stored multi_* facts
+Input JSONL files, ATIF JSON files, and the OpenCode/Antigravity databases are opened read-only. Stored multi_* facts
 contain counters, classifications and source references, never prompt bodies,
 command bodies, configuration bodies or authentication material. The upstream
 Claude tables retain their existing bounded error excerpts. Evidence

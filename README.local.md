@@ -1,6 +1,6 @@
 # cclens-multi
 
-Claude Code・Codex・OpenCode・pi・OMP・Devin CLI のローカルログを共通 SQLite に集計する Rust CLI。コマンド名は `cclens-multi` で、既存の `cclens` と共存する。
+Claude Code・Codex・OpenCode・pi・OMP・Devin CLI・Gemini CLI・Antigravity のローカルログを共通 SQLite に集計する Rust CLI。コマンド名は `cclens-multi` で、既存の `cclens` と共存する。
 
 本家 [lambdalisue/cclens](https://github.com/lambdalisue/cclens) の公開 fork で、Git 履歴と [MIT LICENSE](LICENSE) を保持する。本家の説明は [README.md](README.md)、拡張の契約は [multi-agent spec](docs/specs/multi-agent.md) にある。
 
@@ -40,10 +40,14 @@ cclens-multi get '<example.id>' --agent codex --frozen --json
 | pi | `~/.pi/agent/sessions/` | `--pi PATH` |
 | OMP | `~/.omp/agent/sessions/` | `--omp PATH` |
 | Devin CLI | `~/.local/share/devin/cli/transcripts/` | `--devin PATH`、`XDG_DATA_HOME` |
+| Gemini CLI | `~/.gemini/tmp/` の `session-*.json` / `.jsonl` | `--gemini PATH` |
+| Antigravity | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/` | `--antigravity PATH` |
+
+Gemini CLI / Antigravity はローカル記録のトークン使用量に対応する。費用・サブスクリプション残枠・プロジェクト・ツール成否・設定一覧は推測しない。Antigravity の残枠は公式 `agy usage --json` で別途確認する。
 
 Devin CLI は ATIF v1.7 JSON（ディレクトリまたは単一ファイル）からトークン使用量とプロンプト分類を集計する。プロジェクト・ツールの成否・設定一覧・費用は未対応。
 
-`--home PATH` は別の home 配下を使う。明示指定した入力ルートは DB に記録され、次の増分実行で再利用する。JSONL の入力フラグはディレクトリと単一ファイルのどちらも受け付ける。OpenCode は SQLite とその WAL を読み取り専用のトランザクションで読む。
+`--home PATH` は別の home 配下を使う。明示指定した入力ルートは DB に記録され、次の増分実行で再利用する。JSONL の入力フラグはディレクトリと単一ファイルのどちらも受け付ける。OpenCode / Antigravity は SQLite とその WAL を読み取り専用のトランザクションで読む。
 
 DB は `${XDG_STATE_HOME:-~/.local/state}/cclens-multi/analysis.db`。`--db /absolute/path/analysis.db` で変更できる。入力先への DB 書き込みは拒否する。Unix の保存ディレクトリと DB は所有者のみアクセス可能。消えた入力から抽出済みの履歴は保持し、ソースの不在を表示する。
 
