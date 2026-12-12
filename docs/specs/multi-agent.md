@@ -32,13 +32,39 @@ classifying events. Neither check relies on file size or modification time, so
 same-size rewrites and committed WAL changes remain visible.
 Malformed lines, missing counters, inaccessible sources and unrecognized
 records are reported as coverage gaps. A missing source is not zero usage.
-Claude bookkeeping records that carry no usage, intent or tool outcome (tool
+A streamed Claude response keeps its known model and first available timestamp
+when another block omits either field. Pi and OMP report empty usage objects
+as unavailable and only count reads of a file named exactly `SKILL.md` with
+a parent skill directory. Claude bookkeeping records that carry no usage, intent or tool outcome (tool
 progress, subagent start/result, summaries, titles, API request shapes and
 blobs) are recognized and skipped,
 not counted as unknown (see the known-type list in `src/adapter/claude.rs`).
 
-Codex response usage takes precedence from its first timestamp onward; an older
-cumulative prefix is retained with estimated identity. OpenCode forks remap IDs
+Codex response usage takes precedence from the earliest usable response
+timestamp in the rollout's own thread. Child responses and records without a
+response ID or usable counters do not suppress the parent's cumulative usage.
+When timestamps are missing, file order determines the boundary. Undated
+cumulative records use the session ID and cumulative snapshot sequence to
+distinguish unrelated sessions and repeated values after a reset. Fork baseline
+snapshots that carry no interval are stored only as baseline evidence. A
+consecutive fork prefix verified against the parent's ordered snapshots,
+including the baseline and timestamped records, uses the parent's identity; new
+fork intervals keep the child's identity. Copies are aligned by per-source
+record order rather than raw line numbers. Copies retaining that
+identity still count once. Rows stored before sequence-aware identities are
+reconciled by session, evidence order and boundary only when the cumulative
+boundary is unique in both retained sequences and the immediately surrounding
+evidence agrees. Repeated or overwritten undated boundaries are ambiguous, so
+those rows keep their legacy identity even when that leaves copied history
+counted separately. Matching usage records compare their token intervals as well
+as their cumulative boundary. A legacy counter reset may keep its older
+saturated delta only when the surrounding ordered boundaries prove the same
+record; refreshed rows then supply the corrected delta. A legacy fork parent
+whose baseline was not stored may be aligned by the following verified
+consecutive records. Missing-source history is not dropped. An older
+cumulative prefix is retained with estimated identity. Counter resets without
+a total are detected from decreasing input or output. Refresh re-extracts
+existing sources. Frozen reports keep previously stored facts. OpenCode forks remap IDs
 and may omit parent_id: exact message metadata predating session creation and
 matching an earlier session is copied history. This is an inference, not fuzzy
 text similarity. Indexing all messages before classification makes it independent
@@ -73,7 +99,11 @@ prompts and tool schemas are never retained in the normalized store.
 
 Reports default to 50 rows, flag truncation, accept a maximum limit of 10,000,
 and emit one JSON object. Date boundaries use UTC, with inclusive since and
-exclusive until. `analyze --dry-run` does not create a DB; `--frozen` opens it
+exclusive until. `analyze --dry-run` resolves persisted roots exactly like a refresh without
+creating a DB. An explicit home resets saved roots. An absent or empty directory
+is reported only until it has matching inputs. Missing files keep their history.
+The output database must remain outside input roots even before they exist.
+`analyze` rejects `--frozen` even in preview mode. Other commands with `--frozen` open the DB
 read-only. CLI validation precedes writes. Exit codes are 0 for success with
 explicit coverage gaps, 1 for runtime/input errors, and 2 for invalid arguments.
 Usage, failure and prompt reports stream filtered normalized events from SQLite
@@ -81,7 +111,11 @@ into per-group accumulators, retaining only counters and at most three evidence
 examples per group. All sections of a report share one read snapshot, including
 doctor's separate per-kind queries. Usage sums remain checked unsigned sums with per-counter
 coverage; overflowing sums are NULL. Edit-burst detection still needs the matching
-edit timeline. Row limits bound output, not the events needed for exact totals.
+edit timeline. Evidence is indexed by agent, session and path. Epochs use
+floor division even before 1970. Inventory counts traces in one pass, keeping
+only per-skill counters. Source details are limited in SQLite. Source totals
+still cover all matching files. Row limits bound output, not the events needed
+for exact totals.
 
 Input JSONL files, ATIF JSON files, and the OpenCode/Antigravity databases are opened read-only. Stored multi_* facts
 contain counters, classifications and source references, never prompt bodies,

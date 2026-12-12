@@ -2,7 +2,7 @@
 use super::Event;
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Period {
@@ -112,25 +112,50 @@ pub fn failures(events: impl IntoIterator<Item = Result<Row>>, min: u32) -> Resu
     Ok(json!({"rows":rows}))
 }
 pub fn stuck(events: &Rows, gap: u32, min: u32) -> Value {
-    let edits: Vec<_> = events
-        .iter()
-        .filter_map(|(a, p, e)| {
-            Some(crate::core::thrash::FileEdit {
-                session_id: format!("{a}:{}", e.session_id),
-                project: p.clone().unwrap_or_default(),
-                path: e.target.clone()?,
-                epoch: e.timestamp_ms? / 1000,
-            })
+    let mut edits = Vec::new();
+    let mut timeline: HashMap<_, Vec<(i64, &Event)>> = HashMap::new();
+    let mut unknown = 0;
+    for (agent, project, event) in events {
+        let Some(ms) = event.timestamp_ms else {
+            unknown += 1usize;
+            continue;
+        };
+        let Some(path) = event.target.as_deref() else {
+            continue;
+        };
+        let epoch = ms.div_euclid(1000);
+        timeline
+            .entry((agent.as_str(), event.session_id.as_str(), path))
+            .or_default()
+            .push((epoch, event));
+        edits.push(crate::core::thrash::FileEdit {
+            session_id: format!("{agent}:{}", event.session_id),
+            project: project.clone().unwrap_or_default(),
+            path: path.to_owned(),
+            epoch,
+        });
+    }
+    for entries in timeline.values_mut() {
+        entries.sort_by_key(|(epoch, _)| *epoch);
+    }
+    let episodes = crate::core::thrash::detect_thrash(&edits, i64::from(gap), min);
+    let rows: Vec<_> = episodes.iter().map(|ep| {
+        let (agent, session) = ep.session_id.split_once(':').unwrap();
+        let entries = &timeline[&(agent, session, ep.path.as_str())];
+        let start = entries.partition_point(|(epoch, _)| *epoch < ep.start_epoch);
+        let examples: Vec<_> = entries[start..].iter()
+            .take_while(|(epoch, _)| *epoch <= ep.end_epoch)
+            .take(3).map(|(_, e)| evidence(agent, e)).collect();
+        json!({
+            "agent":agent, "session_id":session, "project":(!ep.project.is_empty()).then_some(&ep.project),
+            "path":ep.path, "edits":ep.edits, "start_epoch":ep.start_epoch,
+            "end_epoch":ep.end_epoch, "measurement":"estimated", "examples":examples
         })
-        .collect();
-    let rows:Vec<_>=crate::core::thrash::detect_thrash(&edits,gap as i64,min).iter().map(|ep|{
-        let (a,s)=ep.session_id.split_once(':').unwrap();
-        let examples:Vec<_>=events.iter().filter(|(agent,_,e)|agent==a&&e.session_id==s&&e.target.as_deref()==Some(&ep.path)&&e.timestamp_ms.is_some_and(|t|t/1000>=ep.start_epoch&&t/1000<=ep.end_epoch)).take(3).map(|(_,_,e)|evidence(a,e)).collect();
-        json!({"agent":a,"session_id":s,"project":if ep.project.is_empty(){None}else{Some(&ep.project)},"path":ep.path,"edits":ep.edits,
-            "start_epoch":ep.start_epoch,"end_epoch":ep.end_epoch,"measurement":"estimated","examples":examples})
     }).collect();
-    json!({"rows":rows,"signal":"edit_density","proves_failed_repair":false,"unknown_timestamp_edits":events.iter().filter(|(_,_,e)|e.timestamp_ms.is_none()).count(),"gap_seconds":gap,"min_edits":min})
+    json!({"rows":rows,"signal":"edit_density","proves_failed_repair":false,
+        "unknown_timestamp_edits":unknown,"gap_seconds":gap,"min_edits":min})
 }
+
 pub fn prompts(events: impl IntoIterator<Item = Result<Row>>) -> Result<Value> {
     let mut groups: BTreeMap<PromptKey, (usize, Vec<Value>)> = BTreeMap::new();
     for row in events {
@@ -152,56 +177,87 @@ pub fn prompts(events: impl IntoIterator<Item = Result<Row>>) -> Result<Value> {
         .collect();
     Ok(json!({"rows":rows}))
 }
-pub fn inventory(mut rows: Vec<Value>, traces: &Rows, project: Option<&str>) -> Value {
-    let overrides: BTreeSet<_> = rows
-        .iter()
-        .filter(|r| r["kind"] == "skill")
-        .filter_map(|r| {
-            Some((
-                r["agent"].as_str()?.to_owned(),
-                r["id"].as_str()?.to_owned(),
-                r["project"].as_str()?.to_owned(),
-            ))
-        })
-        .collect();
-    rows.retain(|r| project.is_none_or(|p| r["project"].as_str() == Some(p)));
-    for row in &mut rows {
-        let matches: Vec<_> = traces
-            .iter()
-            .filter(|(a, project, e)| {
-                row["kind"] == "skill"
-                    && row["agent"] == *a
-                    && e.target.as_deref() == row["id"].as_str()
-                    && (row["project"].as_str() == project.as_deref()
-                        || (row["project"].is_null()
-                            && !project.as_ref().is_some_and(|p| {
-                                overrides.contains(&(
-                                    a.clone(),
-                                    e.target.clone().unwrap(),
-                                    p.clone(),
-                                ))
-                            })))
-            })
-            .collect();
-        let invocations = matches
-            .iter()
-            .filter(|(_, _, e)| e.category.as_deref() != Some("read"))
-            .count();
-        let reads = matches
-            .iter()
-            .filter(|(_, _, e)| e.category.as_deref() == Some("read"))
-            .count();
-        row["observed_invocations"] = json!((invocations > 0).then_some(invocations));
-        row["observed_reads"] = json!((reads > 0).then_some(reads));
-        row["usage_status"] = json!(if matches.is_empty() {
-            "unavailable"
-        } else {
-            "observed_trace"
-        });
-        row["uses"] = Value::Null;
-        row["loaded"] = Value::Null;
+#[derive(Default, Clone, Copy)]
+struct TraceCounts {
+    reads: usize,
+    invocations: usize,
+}
+
+pub fn inventory(rows: Vec<Value>, traces: &Rows, project: Option<&str>) -> Value {
+    let mut catalog = Inventory::new(rows, project);
+    for (agent, project, event) in traces {
+        catalog.observe(agent, project.as_deref(), event);
     }
-    json!({"rows":rows,"observed_skill_traces":traces.len(),"note":"Observed trace counts are lower bounds. Installed or read does not prove loaded; absent traces do not prove unused."})
+    catalog.finish()
+}
+
+pub(super) struct Inventory {
+    rows: Vec<Value>,
+    counts: HashMap<(String, String, Option<String>), TraceCounts>,
+    traces: usize,
+}
+
+fn skill_key(row: &Value) -> Option<(String, String, Option<String>)> {
+    if row["kind"] != "skill" {
+        return None;
+    }
+    Some((
+        row["agent"].as_str()?.to_owned(),
+        row["id"].as_str()?.to_owned(),
+        row["project"].as_str().map(str::to_owned),
+    ))
+}
+
+impl Inventory {
+    pub(super) fn new(mut rows: Vec<Value>, project: Option<&str>) -> Self {
+        rows.retain(|r| project.is_none_or(|p| r["project"].as_str() == Some(p)));
+        let counts = rows
+            .iter()
+            .filter_map(skill_key)
+            .map(|key| (key, TraceCounts::default()))
+            .collect();
+        Self {
+            rows,
+            counts,
+            traces: 0,
+        }
+    }
+
+    pub(super) fn observe(&mut self, agent: &str, project: Option<&str>, event: &Event) {
+        self.traces += 1;
+        let Some(target) = &event.target else { return };
+        let mut key = (agent.to_owned(), target.clone(), project.map(str::to_owned));
+        // Project skills shadow the global skill only within their own project.
+        if key.2.is_some() && !self.counts.contains_key(&key) {
+            key.2 = None;
+        }
+        if let Some(counts) = self.counts.get_mut(&key) {
+            if event.category.as_deref() == Some("read") {
+                counts.reads += 1;
+            } else {
+                counts.invocations += 1;
+            }
+        }
+    }
+
+    pub(super) fn finish(mut self) -> Value {
+        for row in &mut self.rows {
+            let counts = skill_key(row)
+                .map(|key| self.counts[&key])
+                .unwrap_or_default();
+            row["observed_invocations"] =
+                json!((counts.invocations > 0).then_some(counts.invocations));
+            row["observed_reads"] = json!((counts.reads > 0).then_some(counts.reads));
+            row["usage_status"] = json!(if counts.invocations + counts.reads == 0 {
+                "unavailable"
+            } else {
+                "observed_trace"
+            });
+            row["uses"] = Value::Null;
+            row["loaded"] = Value::Null;
+        }
+        json!({"rows":self.rows,"observed_skill_traces":self.traces,"note":"Observed trace counts are lower bounds. Installed or read does not prove loaded; absent traces do not prove unused."})
+    }
 }
 
 #[cfg(test)]
@@ -248,6 +304,33 @@ mod tests {
         assert_eq!(row["unavailable_usage_events"], 1);
         assert_eq!(row["unknown_timestamp_events"], 3);
         assert!(usage(std::iter::once(Err(anyhow::anyhow!("read error"))), None).is_err());
+    }
+
+    #[test]
+    fn edit_evidence_is_scoped_to_each_burst_and_uses_floor_seconds() {
+        let rows: Vec<Row> = [-1500, -100, 10000, 11000, 12000, 13000]
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                (
+                    "codex".into(),
+                    None,
+                    Event {
+                        id: i.to_string(),
+                        session_id: "s:1".into(),
+                        target: Some("src/example.rs".into()),
+                        timestamp_ms: Some(t),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let report = stuck(&rows, 1, 2);
+        assert_eq!(report["rows"][1]["start_epoch"], -2);
+        assert_eq!(report["rows"][1]["end_epoch"], -1);
+        assert_eq!(report["rows"][0]["examples"][0]["id"], "2");
+        assert_eq!(report["rows"][0]["examples"].as_array().unwrap().len(), 3);
+        assert_eq!(report["rows"][1]["examples"].as_array().unwrap().len(), 2);
     }
 
     #[test]

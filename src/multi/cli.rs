@@ -225,26 +225,6 @@ pub fn run() -> Result<()> {
             )
             .exit();
     }
-    let path = database_path(cli.db.clone())?;
-    if cli.dry_run {
-        if !matches!(cli.command, Command::Analyze) {
-            Cli::command()
-                .error(
-                    clap::error::ErrorKind::ArgumentConflict,
-                    "--dry-run is supported only with analyze",
-                )
-                .exit();
-        }
-        let roots = resolve_roots(&cli, None)?;
-        validate_paths(&path, &roots, &cli)?;
-        let rows=roots.sources().iter().filter(|(a,_)|cli.agent.is_none_or(|selected|selected.label()==*a))
-            .map(|(a,p)|Ok(json!({"agent":a,"path":p,"status":if p.exists(){"available"}else{"unavailable"},
-                "files":if !p.exists(){None}else {Some(source_paths(a, p)?.len())}}))).collect::<Result<Vec<_>>>()?;
-        return emit(
-            &json!({"schema_version":1,"dry_run":true,"would_write_db":path,"rows":rows}),
-            cli.json,
-        );
-    }
     if cli.frozen && matches!(cli.command, Command::Analyze) {
         Cli::command()
             .error(
@@ -253,11 +233,20 @@ pub fn run() -> Result<()> {
             )
             .exit();
     }
+    if cli.dry_run && !matches!(cli.command, Command::Analyze) {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--dry-run is supported only with analyze",
+            )
+            .exit();
+    }
+    let path = database_path(cli.db.clone())?;
     let store = if cli.frozen {
         Store::open_readonly(&path)
             .context("open existing store; run cclens-multi analyze first")?
     } else {
-        let prior = if path.is_file() {
+        let prior = if cli.home.is_none() && path.is_file() {
             Store::open_readonly(&path)
                 .ok()
                 .and_then(|s| s.meta("multi_roots").ok().flatten())
@@ -268,6 +257,27 @@ pub fn run() -> Result<()> {
         };
         let roots = resolve_roots(&cli, prior)?;
         validate_paths(&path, &roots, &cli)?;
+        if cli.dry_run {
+            let mut rows = Vec::new();
+            for (agent, root) in roots.sources() {
+                if cli.agent.is_some_and(|selected| selected.label() != agent) {
+                    continue;
+                }
+                let files = if root.try_exists()? {
+                    Some(source_paths(agent, root)?.len())
+                } else {
+                    None
+                };
+                rows.push(json!({
+                    "agent": agent, "path": root, "files": files,
+                    "status": if files.is_some() { "available" } else { "unavailable" },
+                }));
+            }
+            return emit(
+                &json!({"schema_version":1,"dry_run":true,"would_write_db":path,"rows":rows}),
+                cli.json,
+            );
+        }
         let mut store = Store::open(&path)?;
         db::initialize(store.connection())?;
         let stats = analyze(&store, &roots, cli.agent)?;
@@ -310,8 +320,25 @@ pub fn run() -> Result<()> {
         Command::Prompts => {
             db::with_events(&snapshot, &filter, Some("prompt"), |events| prompts(events))?
         }
-        Command::Inventory => inventory(&store, &filter)?,
-        Command::Sources => json!({"rows":db::source_details(&snapshot,filter.agent)?}),
+        Command::Inventory => {
+            let rows = db::inventory(&snapshot, filter.agent)?;
+            let mut catalog = analysis::Inventory::new(rows, filter.project);
+            db::with_events(&snapshot, &filter, Some("skill"), |events| {
+                for row in events {
+                    let (agent, project, event) = row?;
+                    catalog.observe(&agent, project.as_deref(), &event);
+                }
+                Ok(catalog.finish())
+            })?
+        }
+        Command::Sources => {
+            let total: u64 = sources
+                .iter()
+                .filter_map(|row| row["sources"].as_u64())
+                .sum();
+            let rows = db::source_page(&snapshot, filter.agent, i64::from(cli.limit))?;
+            json!({"rows":rows, "total_rows":total})
+        }
         Command::Doctor => {
             json!({
                 "usage":db::with_events(&snapshot, &filter, Some("usage"), |events| usage(events, None))?,
@@ -450,7 +477,6 @@ fn resolve_roots(cli: &Cli, prior: Option<Roots>) -> Result<Roots> {
             })
             .context("set HOME/USERPROFILE or pass --home")?,
     )?;
-    let prior = if cli.home.is_some() { None } else { prior };
     let use_env = std::env::var_os("HOME").is_some_and(|current| Path::new(&current) == home);
     let xdg_data = std::env::var_os("XDG_DATA_HOME")
         .filter(|_| use_env)
@@ -469,82 +495,38 @@ fn resolve_roots(cli: &Cli, prior: Option<Roots>) -> Result<Roots> {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".codex"))
         .join("sessions");
+    // Older databases omit roots added after their initial analysis.
+    let resolve = |explicit: &Option<PathBuf>, saved: fn(&Roots) -> &PathBuf, default: PathBuf| {
+        let saved = prior
+            .as_ref()
+            .map(saved)
+            .filter(|p| !p.as_os_str().is_empty());
+        absolute(explicit.as_ref().or(saved).cloned().unwrap_or(default))
+    };
     Ok(Roots {
-        claude: absolute(
-            cli.claude
-                .clone()
-                .or_else(|| prior.as_ref().map(|r| r.claude.clone()))
-                .unwrap_or(claude_default),
+        claude: resolve(&cli.claude, |r| &r.claude, claude_default)?,
+        codex: resolve(&cli.codex, |r| &r.codex, codex_default)?,
+        opencode: resolve(
+            &cli.opencode,
+            |r| &r.opencode,
+            xdg_data.join("opencode/opencode.db"),
         )?,
-        codex: absolute(
-            cli.codex
-                .clone()
-                .or_else(|| prior.as_ref().map(|r| r.codex.clone()))
-                .unwrap_or(codex_default),
+        pi: resolve(&cli.pi, |r| &r.pi, home.join(".pi/agent/sessions"))?,
+        omp: resolve(&cli.omp, |r| &r.omp, home.join(".omp/agent/sessions"))?,
+        devin: resolve(
+            &cli.devin,
+            |r| &r.devin,
+            xdg_data.join("devin/cli/transcripts"),
         )?,
-        opencode: absolute(
-            cli.opencode
-                .clone()
-                .or_else(|| prior.as_ref().map(|r| r.opencode.clone()))
-                .unwrap_or_else(|| xdg_data.join("opencode/opencode.db")),
-        )?,
-        pi: absolute(
-            cli.pi
-                .clone()
-                .or_else(|| prior.as_ref().map(|r| r.pi.clone()))
-                .unwrap_or_else(|| home.join(".pi/agent/sessions")),
-        )?,
-        omp: absolute(
-            cli.omp
-                .clone()
-                .or_else(|| {
-                    prior
-                        .as_ref()
-                        .map(|r| r.omp.clone())
-                        .filter(|p| !p.as_os_str().is_empty())
-                })
-                .unwrap_or_else(|| home.join(".omp/agent/sessions")),
-        )?,
-        devin: absolute(
-            cli.devin
-                .clone()
-                .or_else(|| {
-                    prior
-                        .as_ref()
-                        .map(|r| r.devin.clone())
-                        .filter(|p| !p.as_os_str().is_empty())
-                })
-                .unwrap_or_else(|| xdg_data.join("devin/cli/transcripts")),
-        )?,
-        gemini: absolute(
-            cli.gemini
-                .clone()
-                .or_else(|| {
-                    prior
-                        .as_ref()
-                        .map(|r| r.gemini.clone())
-                        .filter(|p| !p.as_os_str().is_empty())
-                })
-                .unwrap_or_else(|| home.join(".gemini/tmp")),
-        )?,
-        antigravity: absolute(
-            cli.antigravity
-                .clone()
-                .or_else(|| {
-                    prior
-                        .as_ref()
-                        .map(|r| r.antigravity.clone())
-                        .filter(|p| !p.as_os_str().is_empty())
-                })
-                .unwrap_or_else(|| home.join(".gemini")),
-        )?,
+        gemini: resolve(&cli.gemini, |r| &r.gemini, home.join(".gemini/tmp"))?,
+        antigravity: resolve(&cli.antigravity, |r| &r.antigravity, home.join(".gemini"))?,
         home,
     })
 }
 
 fn validate_paths(database: &Path, roots: &Roots, cli: &Cli) -> Result<()> {
     for (agent, path) in roots.sources() {
-        if database == path || (path.is_dir() && database.starts_with(path)) {
+        if database.starts_with(path) {
             bail!(
                 "--db must be outside input sources; refusing {}",
                 database.display()
@@ -666,6 +648,7 @@ fn analyze(store: &Store, roots: &Roots, selected: Option<Agent>) -> Result<Valu
                 0,
             )?;
         }
+        let populated_directory = !paths.is_empty() && root.is_dir();
         for path in paths {
             let source = path.display().to_string();
             available += 1;
@@ -726,6 +709,12 @@ fn analyze(store: &Store, roots: &Roots, selected: Option<Agent>) -> Result<Valu
             db::replace(conn, agent, &source, &fingerprint, &batch)?;
             parsed += 1;
         }
+        if populated_directory {
+            db::clear_directory_gap(conn, agent, &root_text)?;
+        }
+        if agent == "codex" {
+            db::reconcile_codex_cumulative_identities(conn)?;
+        }
         let projects=conn.prepare("SELECT DISTINCT project FROM multi_sessions WHERE agent=?1 AND project IS NOT NULL")?
             .query_map([agent],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let catalog = adapter::config_multi::read(agent, &roots.home, &projects)?;
@@ -743,18 +732,15 @@ fn analyze(store: &Store, roots: &Roots, selected: Option<Agent>) -> Result<Valu
     )
 }
 
-fn inventory(store: &Store, filter: &db::Filter<'_>) -> Result<Value> {
-    let traces = db::events(store.connection(), filter, Some("skill"))?;
-    let rows = db::inventory(store.connection(), filter.agent)?;
-    Ok(analysis::inventory(rows, &traces, filter.project))
-}
 fn limit_rows(value: &mut Value, limit: usize) {
+    // Source details are already paged by SQLite within this snapshot.
+    let full_count = value.get("total_rows").and_then(Value::as_u64);
     if let Some(rows) = value.get_mut("rows").and_then(Value::as_array_mut) {
-        let total = rows.len();
+        let total = full_count.unwrap_or(rows.len() as u64);
         rows.truncate(limit);
         value["total_rows"] = json!(total);
-        value["truncated"] = json!(total > limit);
-        if total > limit {
+        value["truncated"] = json!(total > limit as u64);
+        if total > limit as u64 {
             value["hint"] =
                 json!("increase --limit or narrow --agent/--project/--model/--since/--until");
         }
