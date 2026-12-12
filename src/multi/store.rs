@@ -258,13 +258,70 @@ fn payload_tokens(payload: &str) -> Tokens {
         .unwrap_or_default()
 }
 
-fn migration_key(row: &CumulativeRow) -> (String, Option<i64>, String, String) {
-    (
-        row.boundary.clone(),
-        row.timestamp_ms,
-        row.prefix.clone(),
-        serde_json::to_string(&row.tokens).unwrap_or_default(),
+fn migration_key(row: &CumulativeRow) -> (String, Option<i64>, String) {
+    (row.boundary.clone(), row.timestamp_ms, row.prefix.clone())
+}
+
+fn saturating_tokens(current: &Tokens, previous: &Tokens) -> Tokens {
+    let delta = |current: Option<u64>, previous: Option<u64>| {
+        current
+            .zip(previous)
+            .map(|(current, previous)| current.saturating_sub(previous))
+    };
+    Tokens {
+        input: delta(current.input, previous.input),
+        output: delta(current.output, previous.output),
+        cache_read: delta(current.cache_read, previous.cache_read),
+        cache_write: delta(current.cache_write, previous.cache_write),
+        reasoning: delta(current.reasoning, previous.reasoning),
+        total: delta(current.total, previous.total),
+    }
+}
+
+fn counters_reset(current: &Tokens, previous: &Tokens) -> bool {
+    current.total.zip(previous.total).map_or_else(
+        || {
+            [
+                current.input.zip(previous.input),
+                current.output.zip(previous.output),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|(current, previous)| current < previous)
+        },
+        |(current, previous)| current < previous,
     )
+}
+
+fn migration_tokens_compatible(
+    legacy: &[usize],
+    donors: &[usize],
+    legacy_position: usize,
+    donor_position: usize,
+    rows: &[CumulativeRow],
+) -> bool {
+    let legacy_row = &rows[legacy[legacy_position]];
+    let donor_row = &rows[donors[donor_position]];
+    if legacy_row.tokens == donor_row.tokens {
+        return true;
+    }
+    if legacy_position == 0 || donor_position == 0 {
+        return false;
+    }
+    let legacy_previous = &rows[legacy[legacy_position - 1]];
+    let donor_previous = &rows[donors[donor_position - 1]];
+    if legacy_previous.boundary != donor_previous.boundary {
+        return false;
+    }
+    let (Ok(current), Ok(donor_previous), Ok(legacy_previous)) = (
+        serde_json::from_str::<Tokens>(&donor_row.boundary),
+        serde_json::from_str::<Tokens>(&donor_previous.boundary),
+        serde_json::from_str::<Tokens>(&legacy_previous.boundary),
+    ) else {
+        return false;
+    };
+    counters_reset(&current, &donor_previous)
+        && legacy_row.tokens == saturating_tokens(&current, &legacy_previous)
 }
 
 fn ordered_legacy_matches(
@@ -272,8 +329,7 @@ fn ordered_legacy_matches(
     donors: &[usize],
     rows: &[CumulativeRow],
 ) -> Vec<(usize, usize)> {
-    let mut positions_by_key: HashMap<(String, Option<i64>, String, String), Vec<usize>> =
-        HashMap::new();
+    let mut positions_by_key: HashMap<(String, Option<i64>, String), Vec<usize>> = HashMap::new();
     for (position, row_index) in donors.iter().enumerate() {
         positions_by_key
             .entry(migration_key(&rows[*row_index]))
@@ -284,7 +340,7 @@ fn ordered_legacy_matches(
     let mut cursor = donors.len();
     let mut matches = Vec::new();
     let mut matched = false;
-    for legacy_index in legacy.iter().rev() {
+    for (legacy_position, legacy_index) in legacy.iter().enumerate().rev() {
         let legacy_row = &rows[*legacy_index];
         let Some(positions) = positions_by_key.get(&migration_key(legacy_row)) else {
             if matched {
@@ -297,16 +353,19 @@ fn ordered_legacy_matches(
             .copied()
             .find(|position| *position < cursor && rows[donors[*position]].line == legacy_row.line);
         let donor_position = if let Some(position) = exact {
-            position
+            migration_tokens_compatible(legacy, donors, legacy_position, position, rows)
+                .then_some(position)
         } else {
-            let count = positions.partition_point(|position| *position < cursor);
-            if count == 0 {
-                if matched {
-                    return Vec::new();
-                }
-                continue;
-            };
-            positions[count - 1]
+            positions.iter().rev().copied().find(|position| {
+                *position < cursor
+                    && migration_tokens_compatible(legacy, donors, legacy_position, *position, rows)
+            })
+        };
+        let Some(donor_position) = donor_position else {
+            if matched {
+                return Vec::new();
+            }
+            continue;
         };
         matched = true;
         cursor = donor_position;
@@ -319,14 +378,17 @@ fn ordered_legacy_matches(
 fn rewrite_cumulative_rows(
     conn: &Connection,
     rows: &mut [CumulativeRow],
-    updates: Vec<(usize, String, String)>,
+    updates: Vec<(usize, String, String, Option<Tokens>)>,
 ) -> Result<()> {
-    for (row_index, target, target_identity) in updates {
+    for (row_index, target, target_identity, tokens) in updates {
         let row = &rows[row_index];
         let source = row.source.clone();
         let old_id = row.id.clone();
         let mut payload: Value = serde_json::from_str(&row.payload)?;
         payload["id"] = Value::String(target.clone());
+        if let Some(tokens) = &tokens {
+            payload["tokens"] = serde_json::to_value(tokens)?;
+        }
         let payload_text = payload.to_string();
         conn.execute(
             "UPDATE multi_observations SET id=?1,payload=?2
@@ -336,6 +398,9 @@ fn rewrite_cumulative_rows(
         let row = &mut rows[row_index];
         row.id = target;
         row.payload = payload_text;
+        if let Some(tokens) = tokens {
+            row.tokens = tokens;
+        }
         row.identity = Some(target_identity);
     }
     Ok(())
@@ -441,25 +506,27 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
                 candidates.push(matches);
             }
         }
-        let mut targets: HashMap<usize, HashSet<(String, String)>> = HashMap::new();
+        let mut targets: HashMap<usize, HashSet<(String, String, usize)>> = HashMap::new();
         for matches in candidates {
             for (legacy_index, donor_index) in matches {
                 let donor = &rows[donor_index];
                 let Some(identity) = donor.identity.clone() else {
                     continue;
                 };
-                targets
-                    .entry(legacy_index)
-                    .or_default()
-                    .insert((donor.id.clone(), identity));
+                targets.entry(legacy_index).or_default().insert((
+                    donor.id.clone(),
+                    identity,
+                    donor_index,
+                ));
             }
         }
         for (legacy_index, row_targets) in targets {
             if row_targets.len() != 1 {
                 continue;
             }
-            let (target, identity) = row_targets.into_iter().next().unwrap();
-            legacy_updates.push((legacy_index, target, identity));
+            let (target, identity, donor_index) = row_targets.into_iter().next().unwrap();
+            let tokens = rows[donor_index].tokens.clone();
+            legacy_updates.push((legacy_index, target, identity, Some(tokens)));
         }
     }
     rewrite_cumulative_rows(conn, &mut rows, legacy_updates)?;
@@ -583,7 +650,7 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
             if row.id == target {
                 continue;
             }
-            updates.push((row_index, target, target_identity));
+            updates.push((row_index, target, target_identity, None));
         }
         rewrite_cumulative_rows(conn, &mut rows, updates)?;
     }
