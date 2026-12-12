@@ -26,8 +26,8 @@ pub fn parse(text: &str, path: &str) -> Batch {
     });
     let mut usage: BTreeMap<String, Event> = BTreeMap::new();
     let mut seen = HashSet::new();
-    let mut calls: HashMap<String, (String, Value)> = HashMap::new();
-    for (line, v) in rows {
+    let mut calls: HashMap<String, (String, &Value)> = HashMap::new();
+    for &(line, ref v) in &rows {
         let ts = common::timestamp(&v["timestamp"]);
         let key = common::string(&v["uuid"]).unwrap_or_else(|| format!("{path}:{line}"));
         let m = &v["message"];
@@ -37,7 +37,10 @@ pub fn parse(text: &str, path: &str) -> Batch {
                 let e = usage.entry(response.clone()).or_insert_with(|| {
                     common::event(format!("response:{response}"), &id, "usage", ts, path, line)
                 });
-                e.model = common::string(&m["model"]);
+                if let Some(model) = common::string(&m["model"]) {
+                    e.model = Some(model);
+                }
+                e.timestamp_ms = e.timestamp_ms.or(ts);
                 let u = &m["usage"];
                 let i = u["input_tokens"].as_u64();
                 let r = u["cache_read_input_tokens"].as_u64();
@@ -79,7 +82,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
                         continue;
                     };
                     let tool = common::string(&b["name"]).unwrap_or_else(|| "unknown".into());
-                    calls.insert(call.clone(), (tool.clone(), b["input"].clone()));
+                    calls.insert(call.clone(), (tool.clone(), &b["input"]));
                     if tool == "Skill" && seen.insert(format!("skill:{call}")) {
                         let mut e =
                             common::event(format!("skill:{call}"), &id, "skill", ts, path, line);
@@ -207,6 +210,19 @@ mod tests {
         );
         assert_eq!(b.events.len(), 1);
         assert_eq!(b.events[0].tokens.total, Some(13));
+    }
+
+    #[test]
+    fn incomplete_stream_blocks_preserve_known_model_and_timestamp() {
+        let batch = parse(
+            r#"{"type":"assistant","sessionId":"s","message":{"id":"reply","model":"demo","usage":{"output_tokens":1}}}
+{"type":"assistant","timestamp":5000,"message":{"id":"reply","usage":{"output_tokens":3}}}"#,
+            "synthetic",
+        );
+        let event = &batch.events[0];
+        assert_eq!(event.model.as_deref(), Some("demo"));
+        assert_eq!(event.timestamp_ms, Some(5000));
+        assert_eq!(event.tokens.output, Some(3));
     }
 
     #[test]

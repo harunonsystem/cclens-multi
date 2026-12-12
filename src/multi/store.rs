@@ -4,7 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-pub const VERSION: &str = "multi-10";
+pub const VERSION: &str = "multi-11";
 
 pub fn initialize(conn: &Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -32,8 +32,11 @@ pub fn initialize(conn: &Connection) -> Result<()> {
 }
 
 pub fn unchanged(conn: &Connection, agent: &str, path: &str, fingerprint: &str) -> Result<bool> {
-    Ok(conn.query_row("SELECT fingerprint=?3 AND version=?4 AND status='available' FROM multi_sources WHERE agent=?1 AND path=?2",
-        params![agent,path,fingerprint,VERSION], |r| r.get(0)).optional()?.unwrap_or(false))
+    let mut stmt = conn.prepare_cached(
+        "SELECT 1 FROM multi_sources WHERE agent=?1 AND path=?2
+         AND fingerprint=?3 AND version=?4 AND status='available'",
+    )?;
+    Ok(stmt.exists(params![agent, path, fingerprint, VERSION])?)
 }
 
 pub fn replace(
@@ -90,6 +93,17 @@ pub fn replace(
         batch.unknown_records,
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+/// A recovered directory is represented by its files. Keep any historical file facts.
+pub fn clear_directory_gap(conn: &Connection, agent: &str, root: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM multi_sources WHERE agent=?1 AND path=?2 AND status IN ('empty','unavailable')
+         AND NOT EXISTS (SELECT 1 FROM multi_sessions WHERE agent=?1 AND source=?2)
+         AND NOT EXISTS (SELECT 1 FROM multi_observations WHERE agent=?1 AND source=?2)",
+        params![agent, root],
+    )?;
     Ok(())
 }
 
@@ -172,8 +186,19 @@ pub fn sources(conn: &Connection, agent: Option<&str>) -> Result<Vec<Value>> {
 }
 
 pub fn source_details(conn: &Connection, agent: Option<&str>) -> Result<Vec<Value>> {
-    let mut stmt=conn.prepare("SELECT agent,path,status,warnings,unknown_records,analyzed_at FROM multi_sources WHERE (?1 IS NULL OR agent=?1) ORDER BY agent,path")?;
-    let rows = stmt.query_map([agent], |r| {
+    source_page(conn, agent, -1)
+}
+
+pub(super) fn source_page(
+    conn: &Connection,
+    agent: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT agent,path,status,warnings,unknown_records,analyzed_at
+         FROM multi_sources WHERE (?1 IS NULL OR agent=?1) ORDER BY agent,path LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![agent, limit], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -183,8 +208,17 @@ pub fn source_details(conn: &Connection, agent: Option<&str>) -> Result<Vec<Valu
             r.get::<_, String>(5)?,
         ))
     })?;
-    rows.map(|row|{let(a,p,s,w,u,t)=row?;let warnings:Vec<String>=serde_json::from_str(&w)?;
-        Ok(serde_json::json!({"agent":a,"path":p,"status":s,"unknown_records":u,"warning_count":warnings.len(),"warnings":warnings.into_iter().take(3).collect::<Vec<_>>(),"analyzed_at":t}))}).collect()
+    rows.map(|row| {
+        let (agent, path, status, raw, unknown, analyzed_at) = row?;
+        let mut warnings: Vec<String> = serde_json::from_str(&raw)?;
+        let count = warnings.len();
+        warnings.truncate(3);
+        Ok(serde_json::json!({
+            "agent": agent, "path": path, "status": status, "unknown_records": unknown,
+            "warning_count": count, "warnings": warnings, "analyzed_at": analyzed_at,
+        }))
+    })
+    .collect()
 }
 
 pub fn event_by_id(
@@ -206,17 +240,18 @@ pub fn event_by_id(
 pub fn save_inventory(conn: &Connection, agent: &str, rows: &[Value]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute("DELETE FROM multi_inventory WHERE agent=?1", [agent])?;
-    for row in rows {
-        tx.execute(
-            "INSERT OR REPLACE INTO multi_inventory VALUES(?1,?2,?3,?4,?5)",
-            params![
+    {
+        let mut insert =
+            tx.prepare("INSERT OR REPLACE INTO multi_inventory VALUES(?1,?2,?3,?4,?5)")?;
+        for row in rows {
+            insert.execute(params![
                 agent,
                 row["path"].as_str(),
                 row["kind"].as_str(),
                 row["id"].as_str(),
                 row.to_string()
-            ],
-        )?;
+            ])?;
+        }
     }
     tx.commit()?;
     Ok(())

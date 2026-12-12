@@ -20,10 +20,36 @@ pub fn parse(text: &str, path: &str) -> Batch {
         parent_id: meta.and_then(|v| common::string(&v["parent_thread_id"])),
         started_ms: meta.and_then(|v| common::timestamp(&v["timestamp"])),
     });
-    let explicit_start = rows
-        .iter()
-        .find(|(_, v)| v["type"] == "token_usage_record")
-        .map(|(line, v)| (*line, common::timestamp(&v["timestamp"])));
+    // Child threads and unusable responses cannot replace the rollout's own counters.
+    let mut first_line = None;
+    let mut first_time = None;
+    let mut usable_responses = HashSet::new();
+    for (line, row) in &rows {
+        if row["type"] != "token_usage_record" {
+            continue;
+        }
+        let payload = &row["payload"];
+        let Some(response) = common::string(&payload["response_id"]) else {
+            continue;
+        };
+        if tokens(&payload["usage"]) == Tokens::default() {
+            continue;
+        }
+        usable_responses.insert(response);
+        if payload["thread_id"]
+            .as_str()
+            .is_some_and(|thread| !thread.is_empty() && thread != id)
+        {
+            continue;
+        }
+        let ts = common::timestamp(&row["timestamp"]);
+        if first_line.is_none() {
+            first_line = Some(*line);
+            first_time = ts;
+        } else if let (Some(previous), Some(time)) = (first_time, ts) {
+            first_time = Some(previous.min(time));
+        }
+    }
     let lifecycle_calls: HashSet<_> = rows
         .iter()
         .filter(|(_, v)| {
@@ -37,7 +63,8 @@ pub fn parse(text: &str, path: &str) -> Batch {
     let mut models = HashMap::new();
     let mut seen = HashSet::new();
     let mut cumulative: Option<Tokens> = None;
-    let mut calls: HashMap<String, (String, Value)> = HashMap::new();
+    let mut undated_snapshots = 0usize;
+    let mut calls = HashMap::new();
     for (line, v) in rows {
         let p = &v["payload"];
         let ts = common::timestamp(&v["timestamp"]);
@@ -56,6 +83,15 @@ pub fn parse(text: &str, path: &str) -> Batch {
                         .push(format!("usage without response identity at line {line}"));
                     continue;
                 };
+                let usage = tokens(&p["usage"]);
+                if usage == Tokens::default() {
+                    batch
+                        .warnings
+                        .push(format!("missing response usage at line {line}"));
+                    if usable_responses.contains(&response) {
+                        continue;
+                    }
+                }
                 let key = format!("response:{response}");
                 if !seen.insert(key.clone()) {
                     continue;
@@ -69,7 +105,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
                     });
                 }
                 let mut e = common::event(key, &session_id, "usage", ts, path, line);
-                e.tokens = tokens(&p["usage"]);
+                e.tokens = usage;
                 e.model = common::string(&p["model"])
                     .or_else(|| {
                         p["turn_id"]
@@ -85,9 +121,10 @@ pub fn parse(text: &str, path: &str) -> Batch {
                 batch.events.push(e);
             }
             Some("event_msg") if p["type"] == "token_count" => {
-                if explicit_start.is_some_and(|(first_line, first_ts)| {
-                    line >= first_line || ts.zip(first_ts).is_none_or(|(old, new)| old >= new)
-                }) {
+                if ts.zip(first_time).map_or_else(
+                    || first_line.is_some_and(|start| line >= start),
+                    |(time, start)| time >= start,
+                ) {
                     continue;
                 }
                 let current = tokens(&p["info"]["total_token_usage"]);
@@ -99,7 +136,18 @@ pub fn parse(text: &str, path: &str) -> Batch {
                     continue;
                 }
                 let delta = if let Some(prev) = &cumulative {
-                    if current.total.zip(prev.total).is_some_and(|(a, b)| a < b) {
+                    if current.total.zip(prev.total).map_or_else(
+                        || {
+                            [
+                                current.input.zip(prev.input),
+                                current.output.zip(prev.output),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .any(|(now, old)| now < old)
+                        },
+                        |(now, old)| now < old,
+                    ) {
                         batch
                             .warnings
                             .push(format!("cumulative usage reset at line {line}"));
@@ -125,11 +173,14 @@ pub fn parse(text: &str, path: &str) -> Batch {
                 } else {
                     current.clone()
                 };
-                // Copied histories retain the original timestamp and cumulative boundary.
-                let key = format!(
-                    "cumulative:{ts:?}:{}",
-                    serde_json::to_string(&current).unwrap()
-                );
+                // Without a timestamp, equal counters alone cannot identify a copied boundary.
+                let boundary = serde_json::to_string(&current).unwrap();
+                let key = if ts.is_some() {
+                    format!("cumulative:{ts:?}:{boundary}")
+                } else {
+                    undated_snapshots += 1;
+                    format!("cumulative:undated:{id}:{undated_snapshots}:{boundary}")
+                };
                 cumulative = Some(current);
                 let mut e = common::event(key, &id, "usage", ts, path, line);
                 e.tokens = delta;
@@ -196,16 +247,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
                 } else if matches!(kind, "function_call" | "custom_tool_call") {
                     if let Some(call) = common::string(&p["call_id"]) {
                         let name = common::string(&p["name"]).unwrap_or_else(|| "unknown".into());
-                        let input = p
-                            .get("arguments")
-                            .or_else(|| p.get("input"))
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        let input = input
-                            .as_str()
-                            .and_then(|s| serde_json::from_str(s).ok())
-                            .unwrap_or(input);
-                        calls.insert(call, (name, input));
+                        calls.insert(call, name);
                     }
                 } else if matches!(kind, "function_call_output" | "custom_tool_call_output") {
                     // Older rollouts have no lifecycle events. Only a structural
@@ -221,7 +263,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
                             continue;
                         }
                         let mut e = common::event(key, &id, "failure", ts, path, line);
-                        e.tool = calls.get(call).map(|(n, _)| n.clone());
+                        e.tool = calls.get(call).cloned();
                         common::failure(&mut e, &output);
                         batch.events.push(e);
                     }
@@ -318,6 +360,67 @@ fn subtract(a: &Tokens, b: &Tokens) -> Tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_usable_same_thread_responses_end_the_legacy_prefix() {
+        let batch = parse(
+            r#"{"type":"session_meta","payload":{"id":"parent"}}
+{"type":"token_usage_record","timestamp":1,"payload":{"response_id":"child-reply","thread_id":"child","usage":{"total_tokens":7}}}
+{"type":"token_usage_record","timestamp":2,"payload":{"usage":{"total_tokens":100}}}
+{"type":"token_usage_record","timestamp":3,"payload":{"response_id":"missing","usage":{}}}
+{"type":"event_msg","timestamp":4,"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":10}}}}
+{"type":"token_usage_record","timestamp":6,"payload":{"response_id":"later","usage":{"total_tokens":5}}}
+{"type":"event_msg","timestamp":5,"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":12}}}}"#,
+            "synthetic",
+        );
+        assert_eq!(
+            batch
+                .events
+                .iter()
+                .filter_map(|e| e.tokens.total)
+                .sum::<u64>(),
+            24
+        );
+        assert_eq!(batch.warnings.len(), 2);
+    }
+
+    #[test]
+    fn missing_timestamps_use_line_order_and_component_resets_keep_usage() {
+        let batch = parse(
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"output_tokens":3}}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":4,"output_tokens":1}}}}
+{"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":2,"output_tokens":1}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":6,"output_tokens":2}}}}"#,
+            "synthetic",
+        );
+        assert_eq!(
+            batch
+                .events
+                .iter()
+                .filter_map(|e| e.tokens.input)
+                .sum::<u64>(),
+            26
+        );
+        assert_eq!(batch.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_timestamp_at_the_transition_falls_back_to_record_order() {
+        let batch = parse(
+            r#"{"type":"token_usage_record","payload":{"response_id":"r1","usage":{"total_tokens":10}}}
+{"type":"event_msg","timestamp":1,"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":10}}}}
+{"type":"token_usage_record","timestamp":2,"payload":{"response_id":"r2","usage":{"total_tokens":5}}}"#,
+            "synthetic",
+        );
+        assert_eq!(
+            batch
+                .events
+                .iter()
+                .filter_map(|e| e.tokens.total)
+                .sum::<u64>(),
+            15
+        );
+    }
+
     #[test]
     fn retains_legacy_prefix_and_counts_exec_errors_once() {
         let records = [

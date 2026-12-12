@@ -8,10 +8,9 @@ use crate::{
     multi::{Batch, Session, Tokens},
 };
 
-#[derive(Clone)]
-struct Call {
+struct Call<'a> {
     name: String,
-    arguments: Value,
+    arguments: &'a Value,
 }
 
 fn failure_text<'a>(message: &'a Value, result_text: &'a str, call: Option<&Call>) -> &'a str {
@@ -47,7 +46,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
     let header = records
         .iter()
         .find(|(_, v)| v["type"] == "session")
-        .map(|(_, v)| v.clone());
+        .map(|(_, v)| v);
     if header.is_none()
         && std::path::Path::new(path).ends_with("observation-pack/ledger.jsonl")
         && !records.is_empty()
@@ -89,7 +88,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
     let mut tool_results: HashSet<String> = HashSet::new();
     let mut current_model = header.as_ref().and_then(|v| common::string(&v["modelId"]));
 
-    for (line, record) in records {
+    for &(line, ref record) in &records {
         match record["type"].as_str() {
             Some("session") => {}
             Some(
@@ -150,9 +149,8 @@ pub fn parse(text: &str, path: &str) -> Batch {
                     session.started_ms = ts;
                 }
                 let content = &message["content"];
-                let content_text = common::text(content);
-                let model = common::string(&message["model"]).or_else(|| current_model.clone());
                 if role == "user" {
+                    let content_text = common::text(content);
                     let event = common::event(entry_id, &session_id, "prompt", ts, path, line);
                     batch.events.extend(common::prompt(event, &content_text));
                     continue;
@@ -172,10 +170,8 @@ pub fn parse(text: &str, path: &str) -> Batch {
                         let cost = usage["cost"]["total"].as_f64();
                         let mut event =
                             common::event(entry_id.clone(), &session_id, "usage", ts, path, line);
-                        if usage.is_null() {
-                            event.measurement = "unavailable".into();
-                        }
-                        event.model = model;
+                        event.model =
+                            common::string(&message["model"]).or_else(|| current_model.clone());
                         event.tokens = Tokens {
                             input: inclusive_input,
                             output: usage["output"].as_u64(),
@@ -186,6 +182,12 @@ pub fn parse(text: &str, path: &str) -> Batch {
                                 .or_else(|| usage["reasoningTokens"].as_u64()),
                             total: usage["totalTokens"].as_u64(),
                         };
+                        if event.tokens == Tokens::default() {
+                            event.measurement = "unavailable".into();
+                            batch
+                                .warnings
+                                .push(format!("missing usage counters at line {line}"));
+                        }
                         event.api_cost_usd = cost;
                         batch.events.push(event);
                     }
@@ -198,7 +200,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
                                 continue;
                             };
                             let name = common::string(&part["name"]).unwrap_or_default();
-                            let arguments = part.get("arguments").cloned().unwrap_or(Value::Null);
+                            let arguments = &part["arguments"];
                             calls.insert(id, Call { name, arguments });
                         }
                     }
@@ -211,12 +213,12 @@ pub fn parse(text: &str, path: &str) -> Batch {
                         continue;
                     }
                     let call = calls.get(&call_id);
-                    let result_text = if content.is_null() {
-                        common::text(&message["details"])
-                    } else {
-                        common::text(content)
-                    };
                     if message["isError"].as_bool() == Some(true) {
+                        let result_text = if content.is_null() {
+                            common::text(&message["details"])
+                        } else {
+                            common::text(content)
+                        };
                         let mut event = common::event(
                             format!("{entry_id}:failure"),
                             &session_id,
@@ -234,7 +236,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
                         continue;
                     };
                     if message["isError"].as_bool() == Some(false) {
-                        for target in common::edit_paths(&call.name, &call.arguments) {
+                        for target in common::edit_paths(&call.name, call.arguments) {
                             let mut event = common::event(
                                 format!("{entry_id}:edit:{target}"),
                                 &session_id,
@@ -257,27 +259,22 @@ pub fn parse(text: &str, path: &str) -> Batch {
                             .eq_ignore_ascii_case("read")
                         && let Some(read_path) = common::string(&call.arguments["path"])
                             .or_else(|| common::string(&call.arguments["file_path"]))
-                            .filter(|p| p.ends_with("SKILL.md"))
+                        && let Some((parent, "SKILL.md")) = read_path.rsplit_once(['/', '\\'])
+                        && let Some(skill) = parent.rsplit(['/', '\\']).next()
+                        && !matches!(skill, "" | "." | "..")
                     {
-                        let skill = read_path
-                            .trim_end_matches("/SKILL.md")
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or("");
-                        if !skill.is_empty() {
-                            let mut event = common::event(
-                                format!("{entry_id}:skill:{skill}"),
-                                &session_id,
-                                "skill",
-                                ts,
-                                path,
-                                line,
-                            );
-                            event.category = Some("read".into());
-                            event.target = Some(skill.to_owned());
-                            event.measurement = "estimated".into();
-                            batch.events.push(event);
-                        }
+                        let mut event = common::event(
+                            format!("{entry_id}:skill:{skill}"),
+                            &session_id,
+                            "skill",
+                            ts,
+                            path,
+                            line,
+                        );
+                        event.category = Some("read".into());
+                        event.target = Some(skill.to_owned());
+                        event.measurement = "estimated".into();
+                        batch.events.push(event);
                     }
                 } else if !matches!(role, "system" | "developer" | "bashExecution") {
                     batch.unknown_records += 1;
@@ -390,6 +387,25 @@ mod tests {
         assert_eq!(b.events[0].model.as_deref(), Some("header"));
         assert_eq!(b.events[1].model.as_deref(), Some("fallback"));
         assert_eq!(b.events[2].model.as_deref(), Some("native"));
+    }
+
+    #[test]
+    fn empty_counters_are_unavailable_and_similar_filenames_are_not_skill_reads() {
+        let batch = parse_lines(&[
+            rec(r#"{"type":"session","id":"s"}"#),
+            rec(
+                r#"{"type":"message","id":"a","message":{"role":"assistant","usage":{},"content":[{"type":"toolCall","name":"read","id":"one","arguments":{"path":"/tmp/demo/NOT_SKILL.md"}},{"type":"toolCall","name":"read","id":"two","arguments":{"path":"SKILL.md"}}]}}"#,
+            ),
+            rec(
+                r#"{"type":"message","id":"b","message":{"role":"toolResult","toolCallId":"one","isError":false}}"#,
+            ),
+            rec(
+                r#"{"type":"message","id":"c","message":{"role":"toolResult","toolCallId":"two","isError":false}}"#,
+            ),
+        ]);
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].measurement, "unavailable");
+        assert!(!batch.warnings.is_empty());
     }
 
     #[test]

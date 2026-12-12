@@ -5,9 +5,26 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+fn synthetic_home(label: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "cclens-{label}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    root.canonicalize().unwrap()
+}
+
 fn cli(root: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cclens-multi"))
         .current_dir(std::env::temp_dir())
+        .env("HOME", root)
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("XDG_DATA_HOME")
         .args(args)
         .arg("--db")
         .arg(root.join("analysis.db"))
@@ -18,14 +35,7 @@ fn cli(root: &std::path::Path, args: &[&str]) -> Output {
 
 #[test]
 fn codex_search_no_matches_are_not_reported_as_failures() {
-    let root = std::env::temp_dir().join(format!(
-        "cclens-search-no-match-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = synthetic_home("search-no-match");
     fs::create_dir_all(root.join("codex")).unwrap();
     let commands = [
         // An empty search result is not an execution error.
@@ -201,14 +211,7 @@ fn codex_search_no_matches_are_not_reported_as_failures() {
 
 #[test]
 fn pi_codemode_failures_use_script_error_without_misclassifying_output() {
-    let root = std::env::temp_dir().join(format!(
-        "cclens-pi-script-error-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = synthetic_home("pi-script-error");
     fs::create_dir_all(root.join("pi")).unwrap();
     let mut records = vec![json!({"type":"session","id":"synthetic-session","cwd":"/tmp/demo"})];
     let cases = [
@@ -331,14 +334,7 @@ fn pi_codemode_failures_use_script_error_without_misclassifying_output() {
 
 #[test]
 fn inventory_preserves_startup_and_body_costs_without_guessing_other_runtimes() {
-    let root = std::env::temp_dir().join(format!(
-        "cclens-inventory-cost-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = synthetic_home("inventory-cost");
     let content = "---\ndescription: abcd\n---\nsynthetic private body";
     for agent in ["claude", "codex"] {
         let dir = root.join(format!(".{agent}"));
@@ -389,14 +385,7 @@ fn inventory_preserves_startup_and_body_costs_without_guessing_other_runtimes() 
 
 #[test]
 fn four_agent_cli_is_idempotent_and_keeps_missing_counters_unknown() {
-    let root = std::env::temp_dir().join(format!(
-        "cclens-multi-test-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = synthetic_home("multi-test");
     for agent in ["claude", "codex", "pi"] {
         fs::create_dir_all(root.join(agent)).unwrap();
     }
@@ -533,14 +522,7 @@ fn four_agent_cli_is_idempotent_and_keeps_missing_counters_unknown() {
 
 #[test]
 fn copied_rollouts_diagnostics_and_closed_stdin_errors_are_safe() {
-    let root = std::env::temp_dir().join(format!(
-        "cclens-evidence-test-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = synthetic_home("evidence-test");
     fs::create_dir_all(root.join(".codex/sessions")).unwrap();
     let mut records = vec![
         json!({"type":"session_meta","payload":{"id":"thread","cwd":"/tmp/demo"}}),
@@ -676,14 +658,7 @@ fn copied_rollouts_diagnostics_and_closed_stdin_errors_are_safe() {
 
 #[test]
 fn omp_usage_is_separate_idempotent_and_keeps_reasoning_and_credentials_safe() {
-    let root = std::env::temp_dir().join(format!(
-        "cclens-omp-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = synthetic_home("omp");
     let sessions = root.join(".omp/agent/sessions");
     fs::create_dir_all(&sessions).unwrap();
     fs::write(sessions.join("session.jsonl"), [
@@ -741,14 +716,7 @@ fn omp_usage_is_separate_idempotent_and_keeps_reasoning_and_credentials_safe() {
 
 #[test]
 fn old_roots_refresh_invalidates_pi_cache_and_discovers_omp_separately() {
-    let root = std::env::temp_dir().join(format!(
-        "cclens-old-roots-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = synthetic_home("old-roots");
     let session = [
         json!({"type":"session","id":"synthetic-session","cwd":"/tmp/example","version":3}),
         json!({"type":"message","id":"a","timestamp":"2026-01-01T00:00:00Z","message":{"role":"assistant","model":"synthetic-model","usage":{"input":10,"cacheRead":3,"cacheWrite":2,"output":7,"reasoningTokens":4,"totalTokens":22}}}),
@@ -828,14 +796,7 @@ fn old_roots_refresh_invalidates_pi_cache_and_discovers_omp_separately() {
 
 #[test]
 fn devin_atif_discovers_transcript_and_counts_only_step_usage() {
-    let root = std::env::temp_dir().join(format!(
-        "cclens-devin-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = synthetic_home("devin");
     let dir = root.join(".local/share/devin/cli/transcripts");
     fs::create_dir_all(&dir).unwrap();
     let transcript = json!({
@@ -891,5 +852,167 @@ fn devin_atif_discovers_transcript_and_counts_only_step_usage() {
         !String::from_utf8_lossy(&fs::read(root.join("analysis.db")).unwrap())
             .contains("SYNTHETIC_PRIVATE_PROMPT")
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn undated_snapshots_distinguish_sessions_and_resets_but_not_copies() {
+    let root = synthetic_home("undated");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    for id in ["first", "second"] {
+        let mut lines = vec![json!({"type":"session_meta","payload":{"id":id}}).to_string()];
+        for total in [10, 10, 4, 10] {
+            lines.push(
+                json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                    "total_token_usage":{"total_tokens":total}
+                }}})
+                .to_string(),
+            );
+        }
+        fs::write(sessions.join(format!("{id}.jsonl")), lines.join("\n")).unwrap();
+    }
+    fs::copy(sessions.join("first.jsonl"), sessions.join("copy.jsonl")).unwrap();
+    let output = cli(&root, &["usage", "--agent", "codex", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 40);
+    assert_eq!(report["rows"][0]["usage_events"], 6);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn preview_reuses_persisted_roots_without_writes() {
+    let root = synthetic_home("preview");
+    let input = root.join("custom");
+    fs::create_dir(&input).unwrap();
+    fs::write(
+        input.join("session.jsonl"),
+        r#"{"type":"session_meta","payload":{"id":"example"}}"#,
+    )
+    .unwrap();
+    let output = cli(
+        &root,
+        &[
+            "analyze",
+            "--home",
+            root.to_str().unwrap(),
+            "--agent",
+            "codex",
+            "--codex",
+            input.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let before = fs::read(root.join("analysis.db")).unwrap();
+    let preview = cli(&root, &["analyze", "--agent", "codex", "--dry-run"]);
+    let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(report["rows"][0]["path"], input.to_str().unwrap());
+    assert_eq!(report["rows"][0]["files"], 1);
+    let reset = cli(
+        &root,
+        &[
+            "analyze",
+            "--agent",
+            "codex",
+            "--dry-run",
+            "--home",
+            root.to_str().unwrap(),
+        ],
+    );
+    let report: Value = serde_json::from_slice(&reset.stdout).unwrap();
+    assert_eq!(
+        report["rows"][0]["path"],
+        root.join(".codex/sessions").to_str().unwrap()
+    );
+    assert!(report["rows"][0]["files"].is_null());
+    assert_eq!(fs::read(root.join("analysis.db")).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn frozen_preview_is_a_usage_error_before_writes() {
+    let root = synthetic_home("frozen-preview");
+    let output = cli(
+        &root,
+        &[
+            "analyze",
+            "--home",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--frozen",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!root.join("analysis.db").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn missing_input_directories_cannot_be_created_by_the_output_database() {
+    let root = synthetic_home("absent");
+    let sessions = root.join(".codex/sessions");
+    let output = cli(
+        &sessions,
+        &[
+            "analyze",
+            "--home",
+            root.to_str().unwrap(),
+            "--agent",
+            "codex",
+        ],
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--db must be outside"));
+    assert!(!sessions.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn recovered_directories_drop_only_their_placeholder_and_keep_missing_files() {
+    let root = synthetic_home("recovered");
+    let sessions = root.join(".codex/sessions");
+    let args = [
+        "analyze",
+        "--agent",
+        "codex",
+        "--home",
+        root.to_str().unwrap(),
+    ];
+    assert!(!cli(&root, &args).status.success());
+    fs::create_dir_all(&sessions).unwrap();
+    assert!(!cli(&root, &args).status.success());
+    fs::write(
+        sessions.join("first.jsonl"),
+        r#"{"type":"session_meta","payload":{"id":"first"}}"#,
+    )
+    .unwrap();
+    let result: Value = serde_json::from_slice(&cli(&root, &args).stdout).unwrap();
+    assert_eq!(result["sources_with_gaps"], 0);
+    fs::rename(sessions.join("first.jsonl"), sessions.join("second.jsonl")).unwrap();
+    let result: Value = serde_json::from_slice(&cli(&root, &args).stdout).unwrap();
+    assert_eq!(result["sources_with_gaps"], 1);
+    let details: Value =
+        serde_json::from_slice(&cli(&root, &["sources", "--frozen"]).stdout).unwrap();
+    let page: Value = serde_json::from_slice(
+        &cli(
+            &root,
+            &["sources", "--agent", "codex", "--frozen", "--limit", "1"],
+        )
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(page["total_rows"], 2);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["rows"][0], details["rows"][0]);
+    assert_eq!(details["total_rows"], 2);
+    assert_eq!(details["rows"][0]["status"], "unavailable");
     fs::remove_dir_all(root).unwrap();
 }

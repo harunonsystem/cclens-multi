@@ -47,14 +47,14 @@ Gemini CLI / Antigravity はローカル記録のトークン使用量に対応�
 
 Devin CLI は ATIF v1.7 JSON（ディレクトリまたは単一ファイル）からトークン使用量とプロンプト分類を集計する。プロジェクト・ツールの成否・設定一覧・費用は未対応。
 
-`--home PATH` は別の home 配下を使う。明示指定した入力ルートは DB に記録され、次の増分実行で再利用する。JSONL の入力フラグはディレクトリと単一ファイルのどちらも受け付ける。OpenCode / Antigravity は SQLite とその WAL を読み取り専用のトランザクションで読む。
+`--home PATH` は別の home 配下を使う。明示指定した入力ルートは DB に記録され、次の増分実行と `analyze --dry-run` で再利用する。`--home` を明示すると保存済みの入力ルートを使わずに探索する。JSONL の入力フラグはディレクトリと単一ファイルのどちらも受け付ける。OpenCode / Antigravity は SQLite とその WAL を読み取り専用のトランザクションで読む。
 
 DB は `${XDG_STATE_HOME:-~/.local/state}/cclens-multi/analysis.db`。`--db /absolute/path/analysis.db` で変更できる。入力先への DB 書き込みは拒否する。Unix の保存ディレクトリと DB は所有者のみアクセス可能。消えた入力から抽出済みの履歴は保持し、ソースの不在を表示する。
 
 ## 指標の読み方
 
 - トークンは入力に cache read/write、出力に reasoning を含む共通形式。cache と reasoning は内数なので重ねて加算しない。欠損は `null`、合計は取得できた値だけの合計。`known_*_events` と `usage_events` を比較する。
-- Codex の旧累積カウンタは差分化し、重複スナップショットを除く。応答単位ログがある区間はそちらを優先する。旧区間の応答同一性は推定のため `estimated_usage_events` に入る。初期累積値の前史が不明な場合は直近応答だけを数え、警告する。
+- Codex の旧累積カウンタは差分化し、重複スナップショットを除く。同じスレッドで応答 ID と使用量が揃った時点から応答単位の記録を優先する。時刻が欠けた場合はファイル内の順序を使う。旧区間の応答同一性は推定のため `estimated_usage_events` に入る。初期累積値の前史が不明な場合は直近応答だけを数え、警告する。
 - 失敗の発生はログの error/終了コードを根拠にし、失敗カテゴリ、編集反復による修正ループ、指示・修正・継続・質問の分類は推定。編集反復だけでは作業の失敗を断定しない。`examples` → `get` で元の JSONL 行番号、ATIF の `step_id`、または SQLite の table/row ID を辿れる。
 - `reported_api_equivalent_usd` はログに記録された API 換算額。モデル料金表から新しく計算しない。`actual_payment_usd` は常に `null`。定額契約の実際の支払額や OpenCode の provider 固有の単位と同一視しない。
 - 設定・skill の存在と Markdown の概算トークン量を収集する。`static_tokens` は定義全体、`startup_tokens` は起動時、`on_demand_tokens` は必要時に読む本文の概算。Claude は既存 parser の `load_mode` を保持し、他の Agent のロード方式・起動時コストは推測せず `null` にする。外部 plugin の全設定や実際のロード状態は網羅しない。Claude 以外の設定 JSON/TOML はファイルのメタデータだけを読む。skill の明示呼び出し・読み取りは区別し、トレースがなければ `null` / `unavailable`。取得できない使用回数をゼロや未使用と扱わない。
