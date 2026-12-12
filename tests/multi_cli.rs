@@ -1162,6 +1162,123 @@ fn upgrading_legacy_divergent_fork_baselines_do_not_merge_independent_usage() {
 }
 
 #[test]
+fn upgrading_legacy_fork_chain_tolerates_missing_parent_baseline() {
+    let root = synthetic_home("legacy-fork-baseline");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let write = |name: &str, meta: Value, totals: &[u64]| {
+        let mut lines = vec![json!({"type":"session_meta","payload":meta}).to_string()];
+        for total in totals {
+            lines.push(
+                json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                    "total_token_usage":{"total_tokens":total}
+                }}})
+                .to_string(),
+            );
+        }
+        fs::write(sessions.join(name), lines.join("\n")).unwrap();
+    };
+    write(
+        "grandparent.jsonl",
+        json!({"id":"legacy-baseline-grandparent"}),
+        &[10],
+    );
+    write(
+        "parent.jsonl",
+        json!({"id":"legacy-baseline-parent","parent_thread_id":"legacy-baseline-grandparent"}),
+        &[10, 14],
+    );
+    write(
+        "child.jsonl",
+        json!({"id":"legacy-baseline-child","parent_thread_id":"legacy-baseline-parent"}),
+        &[10, 14, 16],
+    );
+    let args = ["usage", "--agent", "codex", "--json"];
+    assert!(cli(&root, &args).status.success());
+
+    let conn = rusqlite::Connection::open(root.join("analysis.db")).unwrap();
+    conn.execute(
+        "DELETE FROM multi_observations WHERE agent='codex' AND id LIKE 'usage-baseline:cumulative:%'",
+        [],
+    )
+    .unwrap();
+    rewrite_undated_rows_as_legacy(&conn);
+    conn.execute(
+        "UPDATE multi_sources SET version='multi-10' WHERE agent='codex'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    fs::remove_file(sessions.join("parent.jsonl")).unwrap();
+    let output = cli(&root, &args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 16);
+    assert_eq!(report["rows"][0]["usage_events"], 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn upgrading_legacy_reset_overwrites_keep_copy_history_deduplicated() {
+    let root = synthetic_home("legacy-reset-copy");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let token = |total| {
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":total}
+        }}})
+        .to_string()
+    };
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":"legacy-reset-copy"}}).to_string(),
+        token(10),
+        token(14),
+        token(10),
+        token(16),
+    ]
+    .join("\n");
+    fs::write(sessions.join("original.jsonl"), &lines).unwrap();
+    fs::write(sessions.join("copy.jsonl"), &lines).unwrap();
+    let args = ["usage", "--agent", "codex", "--json"];
+    assert!(cli(&root, &args).status.success());
+
+    let conn = rusqlite::Connection::open(root.join("analysis.db")).unwrap();
+    conn.execute(
+        "DELETE FROM multi_observations
+         WHERE agent='codex' AND id LIKE 'usage:cumulative:undated:legacy-reset-copy:1:%'",
+        [],
+    )
+    .unwrap();
+    rewrite_undated_rows_as_legacy(&conn);
+    conn.execute(
+        "UPDATE multi_sources SET version='multi-10' WHERE agent='codex'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    fs::remove_file(sessions.join("original.jsonl")).unwrap();
+    let copy = sessions.join("copy.jsonl");
+    let text = fs::read_to_string(&copy).unwrap();
+    fs::write(&copy, text.replacen('\n', "\n\n", 1)).unwrap();
+    let output = cli(&root, &args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 30);
+    assert_eq!(report["rows"][0]["usage_events"], 4);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn fork_matching_tolerates_blank_line_offsets_between_parent_copies() {
     let root = synthetic_home("fork-blank-lines");
     let sessions = root.join(".codex/sessions");

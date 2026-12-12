@@ -153,7 +153,6 @@ fn cumulative_parts(id: &str) -> Option<CumulativeId> {
 type CumulativeLine = Option<(String, bool, Option<i64>)>;
 type CumulativeSequences = HashMap<String, Vec<Option<CumulativePoint>>>;
 type CumulativePositions = HashMap<(String, String, u64), usize>;
-type CumulativeDonors = HashMap<(String, usize, String, Option<i64>, String), (String, String)>;
 
 fn ordered_cumulative(rows: &[CumulativeRow]) -> (CumulativeSequences, CumulativePositions) {
     let mut lines: HashMap<(String, String), BTreeMap<u64, CumulativeLine>> = HashMap::new();
@@ -229,6 +228,50 @@ fn ordered_cumulative(rows: &[CumulativeRow]) -> (CumulativeSequences, Cumulativ
         sequences.insert(session, sequence);
     }
     (sequences, positions)
+}
+
+fn migration_key(row: &CumulativeRow) -> (String, Option<i64>, String) {
+    (row.boundary.clone(), row.timestamp_ms, row.prefix.clone())
+}
+
+fn ordered_legacy_matches(
+    legacy: &[usize],
+    donors: &[usize],
+    rows: &[CumulativeRow],
+) -> Vec<(usize, usize)> {
+    let mut positions_by_key: HashMap<(String, Option<i64>, String), Vec<usize>> = HashMap::new();
+    for (position, row_index) in donors.iter().enumerate() {
+        positions_by_key
+            .entry(migration_key(&rows[*row_index]))
+            .or_default()
+            .push(position);
+    }
+
+    let mut cursor = donors.len();
+    let mut matches = Vec::new();
+    for legacy_index in legacy.iter().rev() {
+        let legacy_row = &rows[*legacy_index];
+        let Some(positions) = positions_by_key.get(&migration_key(legacy_row)) else {
+            continue;
+        };
+        let exact = positions
+            .iter()
+            .copied()
+            .find(|position| *position < cursor && rows[donors[*position]].line == legacy_row.line);
+        let donor_position = if let Some(position) = exact {
+            position
+        } else {
+            let count = positions.partition_point(|position| *position < cursor);
+            if count == 0 {
+                continue;
+            };
+            positions[count - 1]
+        };
+        cursor = donor_position;
+        matches.push((*legacy_index, donors[donor_position]));
+    }
+    matches.reverse();
+    matches
 }
 
 fn rewrite_cumulative_rows(
@@ -308,51 +351,61 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
         return Ok(());
     }
     let (sequences, positions) = ordered_cumulative(&rows);
-    let mut donors: CumulativeDonors = HashMap::new();
-    for row in rows
-        .iter()
-        .filter(|row| row.undated && row.identity.is_some())
-    {
-        let Some(line) = row.line else {
+    let mut legacy_groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut donor_groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        if row.line.is_none() || !row.undated {
             continue;
-        };
-        let Some(ordinal) = positions.get(&(row.session_id.clone(), row.source.clone(), line))
-        else {
-            continue;
-        };
-        let Some(identity) = row.identity.clone() else {
-            continue;
-        };
-        donors
-            .entry((
-                row.session_id.clone(),
-                *ordinal,
-                row.boundary.clone(),
-                row.timestamp_ms,
-                row.prefix.clone(),
-            ))
-            .or_insert_with(|| (row.id.clone(), identity));
+        }
+        let key = (row.session_id.clone(), row.source.clone());
+        if row.identity.is_some() {
+            donor_groups.entry(key).or_default().push(index);
+        } else if row.id.starts_with("usage:cumulative:None:") {
+            legacy_groups.entry(key).or_default().push(index);
+        }
     }
-    let legacy_updates: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            row.identity.is_none() && row.undated && row.id.starts_with("usage:cumulative:None:")
-        })
-        .filter_map(|(row_index, row)| {
-            let ordinal =
-                positions.get(&(row.session_id.clone(), row.source.clone(), row.line?))?;
-            donors
-                .get(&(
-                    row.session_id.clone(),
-                    *ordinal,
-                    row.boundary.clone(),
-                    row.timestamp_ms,
-                    row.prefix.clone(),
-                ))
-                .map(|(target, identity)| (row_index, target.clone(), identity.clone()))
-        })
-        .collect();
+    for group in legacy_groups.values_mut().chain(donor_groups.values_mut()) {
+        group.sort_by_key(|index| rows[*index].line);
+    }
+
+    let mut legacy_updates = Vec::new();
+    for ((session, source), legacy) in &legacy_groups {
+        let mut best = 0;
+        let mut candidates = Vec::new();
+        for ((donor_session, donor_source), donors) in &donor_groups {
+            if donor_session != session || donor_source == source {
+                continue;
+            }
+            let matches = ordered_legacy_matches(legacy, donors, &rows);
+            if matches.len() > best {
+                best = matches.len();
+                candidates.clear();
+            }
+            if matches.len() == best {
+                candidates.push(matches);
+            }
+        }
+        let mut targets: HashMap<usize, HashSet<(String, String)>> = HashMap::new();
+        for matches in candidates {
+            for (legacy_index, donor_index) in matches {
+                let donor = &rows[donor_index];
+                let Some(identity) = donor.identity.clone() else {
+                    continue;
+                };
+                targets
+                    .entry(legacy_index)
+                    .or_default()
+                    .insert((donor.id.clone(), identity));
+            }
+        }
+        for (legacy_index, row_targets) in targets {
+            if row_targets.len() != 1 {
+                continue;
+            }
+            let (target, identity) = row_targets.into_iter().next().unwrap();
+            legacy_updates.push((legacy_index, target, identity));
+        }
+    }
     rewrite_cumulative_rows(conn, &mut rows, legacy_updates)?;
 
     let mut rows_by_position: HashMap<(String, usize), Vec<usize>> = HashMap::new();
@@ -391,12 +444,30 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
         else {
             continue;
         };
-        let mut copied = HashSet::new();
-        for (index, child_point) in child_sequence.iter().enumerate() {
+        let parent_missing_legacy_baseline = parent_by_child.contains_key(&parent)
+            && rows.iter().any(|row| {
+                row.session_id == parent && row.id.starts_with("usage:cumulative:None:")
+            })
+            && !rows
+                .iter()
+                .any(|row| row.session_id == parent && row.prefix == "usage-baseline:cumulative:");
+        let child_has_baseline = rows
+            .iter()
+            .any(|row| row.session_id == child && row.prefix == "usage-baseline:cumulative:");
+        let shifted_legacy_baseline = parent_missing_legacy_baseline && child_has_baseline;
+        let mut copied = HashMap::new();
+        for (child_ordinal, child_point) in child_sequence.iter().enumerate() {
             let Some(child_point) = child_point.as_ref() else {
                 break;
             };
-            let Some(Some(parent_point)) = parent_sequence.get(index) else {
+            let Some(parent_ordinal) = (if shifted_legacy_baseline {
+                child_ordinal.checked_sub(1)
+            } else {
+                Some(child_ordinal)
+            }) else {
+                continue;
+            };
+            let Some(Some(parent_point)) = parent_sequence.get(parent_ordinal) else {
                 break;
             };
             if child_point.boundary != parent_point.boundary
@@ -404,11 +475,15 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
             {
                 break;
             }
-            copied.insert(index);
+            copied.insert(child_ordinal, parent_ordinal);
         }
         if copied.is_empty() {
             continue;
         }
+        let copied_parent: HashMap<_, _> = copied
+            .iter()
+            .map(|(child_ordinal, parent_ordinal)| (*parent_ordinal, *child_ordinal))
+            .collect();
         let mut updates = Vec::new();
         for (row_index, row) in rows.iter().enumerate() {
             if row.session_id != child && row.session_id != parent {
@@ -421,22 +496,25 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
             else {
                 continue;
             };
-            if !copied.contains(ordinal) || !row.undated {
+            let parent_ordinal = if row.session_id == child {
+                copied.get(ordinal).copied()
+            } else {
+                copied_parent.get(ordinal).map(|_| *ordinal)
+            };
+            let Some(parent_ordinal) = parent_ordinal else {
+                continue;
+            };
+            if !row.undated {
                 continue;
             }
-            let sequence = if row.session_id == child {
-                child_sequence
-            } else {
-                parent_sequence
-            };
-            let Some(point) = sequence.get(*ordinal).and_then(Option::as_ref) else {
+            let Some(point) = parent_sequence.get(parent_ordinal).and_then(Option::as_ref) else {
                 continue;
             };
             if point.undated_sequence == 0 {
                 continue;
             }
             let target_identity = rows_by_position
-                .get(&(parent.clone(), *ordinal))
+                .get(&(parent.clone(), parent_ordinal))
                 .and_then(|indices| {
                     indices
                         .iter()
