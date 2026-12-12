@@ -45,9 +45,11 @@ timestamp in the rollout's own thread. Child responses and records without a
 response ID or usable counters do not suppress the parent's cumulative usage.
 When timestamps are missing, file order determines the boundary. Undated
 cumulative records use the session ID and cumulative snapshot sequence to
-distinguish unrelated sessions and repeated values after a reset. A consecutive
-fork prefix verified against the parent's identical snapshots uses the parent's
-identity; new fork intervals keep the child's identity. Copies retaining that
+distinguish unrelated sessions and repeated values after a reset. Fork baseline
+snapshots that carry no interval are stored only as baseline evidence. A
+consecutive fork prefix verified against the parent's ordered snapshots,
+including the baseline and timestamped records, uses the parent's identity; new
+fork intervals keep the child's identity. Copies retaining that
 identity still count once. Rows stored before sequence-aware identities are
 reconciled by session, boundary and evidence line without dropping missing-source
 history. An older

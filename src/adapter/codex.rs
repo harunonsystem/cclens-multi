@@ -65,7 +65,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
     let mut models = HashMap::new();
     let mut seen = HashSet::new();
     let mut cumulative: Option<Tokens> = None;
-    let mut cumulative_snapshots = 0usize;
+    let mut undated_snapshots = 0usize;
     let mut calls = HashMap::new();
     for (line, v) in rows {
         let p = &v["payload"];
@@ -137,7 +137,16 @@ pub fn parse(text: &str, path: &str) -> Batch {
                 if cumulative.as_ref() == Some(&current) {
                     continue;
                 }
-                cumulative_snapshots += 1;
+                if ts.is_none() {
+                    undated_snapshots += 1;
+                }
+                // Without a timestamp, equal counters alone cannot identify a copied boundary.
+                let boundary = serde_json::to_string(&current).unwrap();
+                let key = if ts.is_some() {
+                    format!("cumulative:{ts:?}:{boundary}")
+                } else {
+                    format!("cumulative:undated:{id}:{undated_snapshots}:{boundary}")
+                };
                 let delta = if let Some(prev) = &cumulative {
                     if current.total.zip(prev.total).map_or_else(
                         || {
@@ -168,20 +177,15 @@ pub fn parse(text: &str, path: &str) -> Batch {
                     }
                     last
                 } else if batch.sessions[0].parent_id.is_some() {
-                    batch.warnings.push(format!(
-                        "fork cumulative baseline unavailable at line {line}; excluded"
-                    ));
                     cumulative = Some(current);
+                    let mut e = common::event(key, &id, "usage-baseline", ts, path, line);
+                    e.tokens = Tokens::default();
+                    e.model = model.clone();
+                    e.measurement = "unavailable".into();
+                    batch.events.push(e);
                     continue;
                 } else {
                     current.clone()
-                };
-                // Without a timestamp, equal counters alone cannot identify a copied boundary.
-                let boundary = serde_json::to_string(&current).unwrap();
-                let key = if ts.is_some() {
-                    format!("cumulative:{ts:?}:{boundary}")
-                } else {
-                    format!("cumulative:undated:{id}:{cumulative_snapshots}:{boundary}")
                 };
                 cumulative = Some(current);
                 let mut e = common::event(key, &id, "usage", ts, path, line);
