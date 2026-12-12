@@ -1729,8 +1729,13 @@ fn upgrading_legacy_reset_overwrites_keep_copy_history_deduplicated() {
         }}})
         .to_string()
     };
+    let timed = json!({"type":"event_msg","timestamp":"2026-01-01T00:00:01Z","payload":{"type":"token_count","info":{
+        "total_token_usage":{"total_tokens":5}
+    }}})
+    .to_string();
     let lines = [
         json!({"type":"session_meta","payload":{"id":"legacy-reset-copy"}}).to_string(),
+        timed,
         token(10),
         token(14),
         token(10),
@@ -1769,7 +1774,7 @@ fn upgrading_legacy_reset_overwrites_keep_copy_history_deduplicated() {
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["rows"][0]["total_tokens"], 30);
-    assert_eq!(report["rows"][0]["usage_events"], 4);
+    assert_eq!(report["rows"][0]["usage_events"], 5);
     fs::remove_dir_all(root).unwrap();
 }
 

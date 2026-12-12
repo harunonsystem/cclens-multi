@@ -309,6 +309,25 @@ fn previous_cumulative<'a>(
         .max_by_key(|candidate| candidate.line)
 }
 
+fn overwritten_gap_compatible(
+    rows: &[CumulativeRow],
+    legacy_row: &CumulativeRow,
+    donor_previous: &CumulativeRow,
+) -> bool {
+    donor_previous.undated
+        && rows.iter().any(|row| {
+            row.session_id == legacy_row.session_id
+                && row.source == legacy_row.source
+                && row.line.is_some_and(|line| {
+                    legacy_row
+                        .line
+                        .is_some_and(|legacy_line| line > legacy_line)
+                })
+                && row.prefix == donor_previous.prefix
+                && row.boundary == donor_previous.boundary
+        })
+}
+
 fn previous_evidence_compatible(
     rows: &[CumulativeRow],
     legacy_row: &CumulativeRow,
@@ -320,9 +339,10 @@ fn previous_evidence_compatible(
         previous_cumulative(rows, donor_row),
     ) {
         (Some(legacy_previous), Some(donor_previous)) => {
-            legacy_previous.prefix == donor_previous.prefix
+            (legacy_previous.prefix == donor_previous.prefix
                 && legacy_previous.boundary == donor_previous.boundary
-                && legacy_previous.timestamp_ms == donor_previous.timestamp_ms
+                && legacy_previous.timestamp_ms == donor_previous.timestamp_ms)
+                || overwritten_gap_compatible(rows, legacy_row, donor_previous)
         }
         (None, None) => true,
         _ => !repeated_boundary,
