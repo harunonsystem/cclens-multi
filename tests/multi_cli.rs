@@ -1107,6 +1107,101 @@ fn upgrading_legacy_fork_history_uses_verified_parent_identity() {
 }
 
 #[test]
+fn upgrading_legacy_divergent_fork_baselines_do_not_merge_independent_usage() {
+    let root = synthetic_home("legacy-divergent-fork");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let write = |name: &str, id: &str, totals: &[u64]| {
+        let mut lines = vec![json!({"type":"session_meta","payload":{"id":id}}).to_string()];
+        for total in totals {
+            lines.push(
+                json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                    "total_token_usage":{"total_tokens":total}
+                }}})
+                .to_string(),
+            );
+        }
+        fs::write(sessions.join(name), lines.join("\n")).unwrap();
+    };
+    write("parent.jsonl", "legacy-divergent-parent", &[10, 20]);
+    write("fork.jsonl", "legacy-divergent-child", &[15, 20]);
+    let args = ["usage", "--agent", "codex", "--json"];
+    assert!(cli(&root, &args).status.success());
+
+    let conn = rusqlite::Connection::open(root.join("analysis.db")).unwrap();
+    rewrite_undated_rows_as_legacy(&conn);
+    conn.execute(
+        "UPDATE multi_sources SET version='multi-10' WHERE agent='codex'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let fork = sessions.join("fork.jsonl");
+    let text = fs::read_to_string(&fork).unwrap();
+    fs::write(
+        &fork,
+        text.replacen(
+            "\"id\":\"legacy-divergent-child\"",
+            "\"id\":\"legacy-divergent-child\",\"parent_thread_id\":\"legacy-divergent-parent\"",
+            1,
+        ),
+    )
+    .unwrap();
+    fs::remove_file(sessions.join("parent.jsonl")).unwrap();
+    let output = cli(&root, &args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 25);
+    assert_eq!(report["rows"][0]["usage_events"], 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fork_matching_tolerates_blank_line_offsets_between_parent_copies() {
+    let root = synthetic_home("fork-blank-lines");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let token = |total| {
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":total}
+        }}})
+        .to_string()
+    };
+    let parent_meta = json!({"type":"session_meta","payload":{"id":"blank-parent"}}).to_string();
+    fs::write(
+        sessions.join("parent.jsonl"),
+        [parent_meta.clone(), token(10), token(14)].join("\n"),
+    )
+    .unwrap();
+    fs::write(
+        sessions.join("copy.jsonl"),
+        [parent_meta, String::new(), token(10), token(14)].join("\n"),
+    )
+    .unwrap();
+    let child_meta = json!({"type":"session_meta","payload":{"id":"blank-child","parent_thread_id":"blank-parent"}});
+    fs::write(
+        sessions.join("fork.jsonl"),
+        [child_meta.to_string(), token(10), token(14), token(16)].join("\n"),
+    )
+    .unwrap();
+    let output = cli(&root, &["usage", "--agent", "codex", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 16);
+    assert_eq!(report["rows"][0]["usage_events"], 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn fork_chains_keep_grandparent_history_on_the_original_identity() {
     let root = synthetic_home("fork-chain");
     let sessions = root.join(".codex/sessions");

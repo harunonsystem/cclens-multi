@@ -84,7 +84,6 @@ pub fn replace(
             ])?;
         }
     }
-    reconcile_legacy_codex_cumulative(&tx, agent, batch)?;
     source(
         &tx,
         agent,
@@ -153,16 +152,17 @@ fn cumulative_parts(id: &str) -> Option<CumulativeId> {
 
 type CumulativeLine = Option<(String, bool, Option<i64>)>;
 type CumulativeSequences = HashMap<String, Vec<Option<CumulativePoint>>>;
-type CumulativePositions = HashMap<(String, u64), usize>;
+type CumulativePositions = HashMap<(String, String, u64), usize>;
+type CumulativeDonors = HashMap<(String, usize, String, Option<i64>, String), (String, String)>;
 
 fn ordered_cumulative(rows: &[CumulativeRow]) -> (CumulativeSequences, CumulativePositions) {
-    let mut lines: HashMap<String, BTreeMap<u64, CumulativeLine>> = HashMap::new();
+    let mut lines: HashMap<(String, String), BTreeMap<u64, CumulativeLine>> = HashMap::new();
     for row in rows {
         let Some(line) = row.line else {
             continue;
         };
         let entry = lines
-            .entry(row.session_id.clone())
+            .entry((row.session_id.clone(), row.source.clone()))
             .or_default()
             .entry(line)
             .or_insert_with(|| Some((row.boundary.clone(), row.undated, row.timestamp_ms)));
@@ -171,25 +171,59 @@ fn ordered_cumulative(rows: &[CumulativeRow]) -> (CumulativeSequences, Cumulativ
         }
     }
 
-    let mut sequences = HashMap::new();
+    let mut per_session: HashMap<String, Vec<Vec<CumulativeLine>>> = HashMap::new();
     let mut positions = HashMap::new();
-    for (session, line_points) in lines {
+    for ((session, source), line_points) in lines {
+        let mut sequence = Vec::new();
+        for (line, point) in line_points {
+            positions.insert((session.clone(), source.clone(), line), sequence.len());
+            sequence.push(point);
+        }
+        per_session.entry(session).or_default().push(sequence);
+    }
+
+    let mut sequences = HashMap::new();
+    for (session, sources) in per_session {
+        let len = sources.iter().map(Vec::len).max().unwrap_or(0);
         let mut sequence = Vec::new();
         let mut undated_sequence = 0;
-        for (line, point) in line_points {
-            positions.insert((session.clone(), line), sequence.len());
-            sequence.push(point.map(|(boundary, undated, timestamp_ms)| {
-                let point_sequence = if undated {
-                    undated_sequence += 1;
-                    undated_sequence
-                } else {
-                    0
+        for index in 0..len {
+            let mut consensus = None;
+            let mut found = false;
+            let mut conflict = false;
+            for source in &sources {
+                let Some(point) = source.get(index) else {
+                    continue;
                 };
-                CumulativePoint {
-                    boundary,
-                    timestamp_ms,
-                    undated_sequence: point_sequence,
+                let Some(point) = point.as_ref() else {
+                    conflict = true;
+                    break;
+                };
+                if !found {
+                    consensus = Some(point.clone());
+                    found = true;
+                } else if consensus.as_ref() != Some(point) {
+                    conflict = true;
+                    break;
                 }
+            }
+            if conflict || !found {
+                sequence.push(None);
+                continue;
+            }
+            let Some((boundary, undated, timestamp_ms)) = consensus else {
+                continue;
+            };
+            let point_sequence = if undated {
+                undated_sequence += 1;
+                undated_sequence
+            } else {
+                0
+            };
+            sequence.push(Some(CumulativePoint {
+                boundary,
+                timestamp_ms,
+                undated_sequence: point_sequence,
             }));
         }
         sequences.insert(session, sequence);
@@ -197,7 +231,32 @@ fn ordered_cumulative(rows: &[CumulativeRow]) -> (CumulativeSequences, Cumulativ
     (sequences, positions)
 }
 
-pub fn reconcile_codex_fork_copies(conn: &Connection) -> Result<()> {
+fn rewrite_cumulative_rows(
+    conn: &Connection,
+    rows: &mut [CumulativeRow],
+    updates: Vec<(usize, String, String)>,
+) -> Result<()> {
+    for (row_index, target, target_identity) in updates {
+        let row = &rows[row_index];
+        let source = row.source.clone();
+        let old_id = row.id.clone();
+        let mut payload: Value = serde_json::from_str(&row.payload)?;
+        payload["id"] = Value::String(target.clone());
+        let payload_text = payload.to_string();
+        conn.execute(
+            "UPDATE multi_observations SET id=?1,payload=?2
+             WHERE agent='codex' AND source=?3 AND id=?4",
+            params![target, payload_text, source, old_id],
+        )?;
+        let row = &mut rows[row_index];
+        row.id = target;
+        row.payload = payload_text;
+        row.identity = Some(target_identity);
+    }
+    Ok(())
+}
+
+pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare(
         "SELECT id,parent_id FROM multi_sessions
          WHERE agent='codex' AND parent_id IS NOT NULL",
@@ -208,9 +267,6 @@ pub fn reconcile_codex_fork_copies(conn: &Connection) -> Result<()> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
-    if relations.is_empty() {
-        return Ok(());
-    }
 
     let mut stmt = conn.prepare(
         "SELECT source,id,session_id,payload,timestamp_ms,json_extract(payload,'$.evidence.line')
@@ -252,12 +308,60 @@ pub fn reconcile_codex_fork_copies(conn: &Connection) -> Result<()> {
         return Ok(());
     }
     let (sequences, positions) = ordered_cumulative(&rows);
+    let mut donors: CumulativeDonors = HashMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| row.undated && row.identity.is_some())
+    {
+        let Some(line) = row.line else {
+            continue;
+        };
+        let Some(ordinal) = positions.get(&(row.session_id.clone(), row.source.clone(), line))
+        else {
+            continue;
+        };
+        let Some(identity) = row.identity.clone() else {
+            continue;
+        };
+        donors
+            .entry((
+                row.session_id.clone(),
+                *ordinal,
+                row.boundary.clone(),
+                row.timestamp_ms,
+                row.prefix.clone(),
+            ))
+            .or_insert_with(|| (row.id.clone(), identity));
+    }
+    let legacy_updates: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            row.identity.is_none() && row.undated && row.id.starts_with("usage:cumulative:None:")
+        })
+        .filter_map(|(row_index, row)| {
+            let ordinal =
+                positions.get(&(row.session_id.clone(), row.source.clone(), row.line?))?;
+            donors
+                .get(&(
+                    row.session_id.clone(),
+                    *ordinal,
+                    row.boundary.clone(),
+                    row.timestamp_ms,
+                    row.prefix.clone(),
+                ))
+                .map(|(target, identity)| (row_index, target.clone(), identity.clone()))
+        })
+        .collect();
+    rewrite_cumulative_rows(conn, &mut rows, legacy_updates)?;
+
     let mut rows_by_position: HashMap<(String, usize), Vec<usize>> = HashMap::new();
     for (index, row) in rows.iter().enumerate() {
         let Some(line) = row.line else {
             continue;
         };
-        let Some(ordinal) = positions.get(&(row.session_id.clone(), line)) else {
+        let Some(ordinal) = positions.get(&(row.session_id.clone(), row.source.clone(), line))
+        else {
             continue;
         };
         rows_by_position
@@ -313,7 +417,8 @@ pub fn reconcile_codex_fork_copies(conn: &Connection) -> Result<()> {
             let Some(line) = row.line else {
                 continue;
             };
-            let Some(ordinal) = positions.get(&(row.session_id.clone(), line)) else {
+            let Some(ordinal) = positions.get(&(row.session_id.clone(), row.source.clone(), line))
+            else {
                 continue;
             };
             if !copied.contains(ordinal) || !row.undated {
@@ -347,81 +452,7 @@ pub fn reconcile_codex_fork_copies(conn: &Connection) -> Result<()> {
             }
             updates.push((row_index, target, target_identity));
         }
-        for (row_index, target, target_identity) in updates {
-            let row = &rows[row_index];
-            let source = row.source.clone();
-            let old_id = row.id.clone();
-            let mut payload: Value = serde_json::from_str(&row.payload)?;
-            payload["id"] = Value::String(target.clone());
-            let payload_text = payload.to_string();
-            conn.execute(
-                "UPDATE multi_observations SET id=?1,payload=?2
-                 WHERE agent='codex' AND source=?3 AND id=?4",
-                params![target, payload_text, source, old_id],
-            )?;
-            let row = &mut rows[row_index];
-            row.id = target;
-            row.payload = payload_text;
-            row.identity = Some(target_identity);
-        }
-    }
-    Ok(())
-}
-
-fn reconcile_legacy_codex_cumulative(conn: &Connection, agent: &str, batch: &Batch) -> Result<()> {
-    if agent != "codex"
-        || !batch
-            .events
-            .iter()
-            .any(|event| event.id.starts_with("usage:cumulative:undated:"))
-    {
-        return Ok(());
-    }
-    let legacy = "usage:cumulative:None:";
-    let mut stmt = conn.prepare(
-        "SELECT source,id,session_id,payload,json_extract(payload,'$.evidence.line')
-         FROM multi_observations
-         WHERE agent='codex' AND id LIKE 'usage:cumulative:None:%'",
-    )?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<u64>>(4)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-    if rows.is_empty() {
-        return Ok(());
-    }
-
-    for event in batch
-        .events
-        .iter()
-        .filter(|event| event.id.starts_with("usage:cumulative:undated:"))
-    {
-        for (source, id, session, payload, line) in &rows {
-            let Some(boundary) = id.strip_prefix(legacy) else {
-                continue;
-            };
-            if event.session_id != *session
-                || !event.id.ends_with(boundary)
-                || event.evidence.line.map(|event_line| event_line as u64) != *line
-            {
-                continue;
-            }
-            let mut payload: Value = serde_json::from_str(payload)?;
-            payload["id"] = Value::String(event.id.clone());
-            conn.execute(
-                "UPDATE multi_observations SET id=?1,payload=?2
-                 WHERE agent='codex' AND source=?3 AND id=?4",
-                params![event.id, payload.to_string(), source, id],
-            )?;
-        }
+        rewrite_cumulative_rows(conn, &mut rows, updates)?;
     }
     Ok(())
 }

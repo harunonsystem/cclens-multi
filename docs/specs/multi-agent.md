@@ -49,10 +49,11 @@ distinguish unrelated sessions and repeated values after a reset. Fork baseline
 snapshots that carry no interval are stored only as baseline evidence. A
 consecutive fork prefix verified against the parent's ordered snapshots,
 including the baseline and timestamped records, uses the parent's identity; new
-fork intervals keep the child's identity. Copies retaining that
+fork intervals keep the child's identity. Copies are aligned by per-source
+record order rather than raw line numbers. Copies retaining that
 identity still count once. Rows stored before sequence-aware identities are
-reconciled by session, boundary and evidence line without dropping missing-source
-history. An older
+reconciled by session, ordered position and boundary without dropping
+missing-source history. An older
 cumulative prefix is retained with estimated identity. Counter resets without
 a total are detected from decreasing input or output. Refresh re-extracts
 existing sources. Frozen reports keep previously stored facts. OpenCode forks remap IDs
