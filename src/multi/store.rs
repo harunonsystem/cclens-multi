@@ -309,11 +309,35 @@ fn previous_cumulative<'a>(
         .max_by_key(|candidate| candidate.line)
 }
 
+fn previous_evidence_compatible(
+    rows: &[CumulativeRow],
+    legacy_row: &CumulativeRow,
+    donor_row: &CumulativeRow,
+    repeated_boundary: bool,
+) -> bool {
+    match (
+        previous_cumulative(rows, legacy_row),
+        previous_cumulative(rows, donor_row),
+    ) {
+        (Some(legacy_previous), Some(donor_previous)) => {
+            legacy_previous.prefix == donor_previous.prefix
+                && legacy_previous.boundary == donor_previous.boundary
+                && legacy_previous.timestamp_ms == donor_previous.timestamp_ms
+        }
+        (None, None) => true,
+        _ => !repeated_boundary,
+    }
+}
+
 fn migration_tokens_compatible(
     legacy_row: &CumulativeRow,
     donor_row: &CumulativeRow,
     rows: &[CumulativeRow],
+    repeated_boundary: bool,
 ) -> bool {
+    if !previous_evidence_compatible(rows, legacy_row, donor_row, repeated_boundary) {
+        return false;
+    }
     if legacy_row.tokens == donor_row.tokens {
         return true;
     }
@@ -363,7 +387,12 @@ fn ordered_legacy_matches(
         };
         let compatible = |position: usize| {
             position < cursor
-                && migration_tokens_compatible(legacy_row, &rows[donors[position]], rows)
+                && migration_tokens_compatible(
+                    legacy_row,
+                    &rows[donors[position]],
+                    rows,
+                    positions.len() > 1,
+                )
         };
         let donor_position = positions
             .iter()
