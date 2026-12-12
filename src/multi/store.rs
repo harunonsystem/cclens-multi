@@ -297,10 +297,7 @@ fn reconcile_legacy_codex_cumulative(conn: &Connection, agent: &str, batch: &Bat
                 || session_parent.as_deref() == Some(event.session_id.as_str());
             if !same_thread
                 || !event.id.ends_with(boundary)
-                || !event
-                    .evidence
-                    .line
-                    .is_some_and(|event_line| Some(event_line as u64) == *line)
+                || event.evidence.line.map(|event_line| event_line as u64) != *line
             {
                 continue;
             }
