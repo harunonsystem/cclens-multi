@@ -309,43 +309,22 @@ fn previous_cumulative<'a>(
         .max_by_key(|candidate| candidate.line)
 }
 
-fn overwritten_gap_compatible(
-    rows: &[CumulativeRow],
-    legacy_row: &CumulativeRow,
-    donor_previous: &CumulativeRow,
-) -> bool {
-    donor_previous.undated
-        && rows.iter().any(|row| {
-            row.session_id == legacy_row.session_id
-                && row.source == legacy_row.source
-                && row.line.is_some_and(|line| {
-                    legacy_row
-                        .line
-                        .is_some_and(|legacy_line| line > legacy_line)
-                })
-                && row.prefix == donor_previous.prefix
-                && row.boundary == donor_previous.boundary
-        })
-}
-
 fn previous_evidence_compatible(
     rows: &[CumulativeRow],
     legacy_row: &CumulativeRow,
     donor_row: &CumulativeRow,
-    repeated_boundary: bool,
 ) -> bool {
     match (
         previous_cumulative(rows, legacy_row),
         previous_cumulative(rows, donor_row),
     ) {
         (Some(legacy_previous), Some(donor_previous)) => {
-            (legacy_previous.prefix == donor_previous.prefix
+            legacy_previous.prefix == donor_previous.prefix
                 && legacy_previous.boundary == donor_previous.boundary
-                && legacy_previous.timestamp_ms == donor_previous.timestamp_ms)
-                || overwritten_gap_compatible(rows, legacy_row, donor_previous)
+                && legacy_previous.timestamp_ms == donor_previous.timestamp_ms
         }
         (None, None) => true,
-        _ => !repeated_boundary,
+        _ => false,
     }
 }
 
@@ -353,9 +332,8 @@ fn migration_tokens_compatible(
     legacy_row: &CumulativeRow,
     donor_row: &CumulativeRow,
     rows: &[CumulativeRow],
-    repeated_boundary: bool,
 ) -> bool {
-    if !previous_evidence_compatible(rows, legacy_row, donor_row, repeated_boundary) {
+    if !previous_evidence_compatible(rows, legacy_row, donor_row) {
         return false;
     }
     if legacy_row.tokens == donor_row.tokens {
@@ -394,25 +372,26 @@ fn ordered_legacy_matches(
             .push(position);
     }
 
+    let mut legacy_key_counts: HashMap<(String, Option<i64>, String), usize> = HashMap::new();
+    for row_index in legacy {
+        *legacy_key_counts
+            .entry(migration_key(&rows[*row_index]))
+            .or_insert(0) += 1;
+    }
+
     let mut cursor = donors.len();
     let mut matches = Vec::new();
-    let mut matched = false;
     for legacy_index in legacy.iter().rev() {
         let legacy_row = &rows[*legacy_index];
         let Some(positions) = positions_by_key.get(&migration_key(legacy_row)) else {
-            if matched {
-                return Vec::new();
-            }
             continue;
         };
+        if positions.len() != 1 || legacy_key_counts[&migration_key(legacy_row)] != 1 {
+            continue;
+        }
         let compatible = |position: usize| {
             position < cursor
-                && migration_tokens_compatible(
-                    legacy_row,
-                    &rows[donors[position]],
-                    rows,
-                    positions.len() > 1,
-                )
+                && migration_tokens_compatible(legacy_row, &rows[donors[position]], rows)
         };
         let donor_position = positions
             .iter()
@@ -428,12 +407,8 @@ fn ordered_legacy_matches(
                     .find(|position| compatible(*position))
             });
         let Some(donor_position) = donor_position else {
-            if matched {
-                return Vec::new();
-            }
             continue;
         };
-        matched = true;
         cursor = donor_position;
         matches.push((*legacy_index, donors[donor_position]));
     }

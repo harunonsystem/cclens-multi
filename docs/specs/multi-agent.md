@@ -52,14 +52,16 @@ including the baseline and timestamped records, uses the parent's identity; new
 fork intervals keep the child's identity. Copies are aligned by per-source
 record order rather than raw line numbers. Copies retaining that
 identity still count once. Rows stored before sequence-aware identities are
-reconciled by session, evidence order and boundary, allowing gaps only when the
-correspondence is unique and does not move a later record before unmatched earlier
-evidence. Matching usage records compare their token intervals as well as their
-cumulative boundary. A legacy counter reset may keep its older saturated delta
-only when the surrounding ordered boundaries prove the same record; refreshed
-rows then supply the corrected delta. A legacy fork parent whose baseline was
-not stored may be aligned by the following verified consecutive records.
-Missing-source history is not dropped. An older
+reconciled by session, evidence order and boundary only when the cumulative
+boundary is unique in both retained sequences and the immediately surrounding
+evidence agrees. Repeated or overwritten undated boundaries are ambiguous, so
+those rows keep their legacy identity even when that leaves copied history
+counted separately. Matching usage records compare their token intervals as well
+as their cumulative boundary. A legacy counter reset may keep its older
+saturated delta only when the surrounding ordered boundaries prove the same
+record; refreshed rows then supply the corrected delta. A legacy fork parent
+whose baseline was not stored may be aligned by the following verified
+consecutive records. Missing-source history is not dropped. An older
 cumulative prefix is retained with estimated identity. Counter resets without
 a total are detected from decreasing input or output. Refresh re-extracts
 existing sources. Frozen reports keep previously stored facts. OpenCode forks remap IDs

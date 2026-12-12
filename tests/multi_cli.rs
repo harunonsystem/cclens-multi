@@ -1511,7 +1511,7 @@ fn upgrading_legacy_reset_after_timestamped_boundary_matches() {
 }
 
 #[test]
-fn upgrading_legacy_shifted_short_copy_skips_incompatible_reset_line() {
+fn upgrading_legacy_shifted_short_copy_preserves_ambiguous_reset_history() {
     let root = synthetic_home("legacy-shifted-short-copy");
     let sessions = root.join(".codex/sessions");
     fs::create_dir_all(&sessions).unwrap();
@@ -1564,8 +1564,8 @@ fn upgrading_legacy_shifted_short_copy_skips_incompatible_reset_line() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["rows"][0]["total_tokens"], 17);
-    assert_eq!(report["rows"][0]["usage_events"], 3);
+    assert_eq!(report["rows"][0]["total_tokens"], 27);
+    assert_eq!(report["rows"][0]["usage_events"], 4);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1719,7 +1719,7 @@ fn upgrading_legacy_input_output_reset_matches_despite_old_delta() {
 }
 
 #[test]
-fn upgrading_legacy_reset_overwrites_keep_copy_history_deduplicated() {
+fn upgrading_legacy_reset_overwrites_preserve_ambiguous_copy_history() {
     let root = synthetic_home("legacy-reset-copy");
     let sessions = root.join(".codex/sessions");
     fs::create_dir_all(&sessions).unwrap();
@@ -1773,8 +1773,82 @@ fn upgrading_legacy_reset_overwrites_keep_copy_history_deduplicated() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["rows"][0]["total_tokens"], 30);
-    assert_eq!(report["rows"][0]["usage_events"], 5);
+    assert_eq!(report["rows"][0]["total_tokens"], 44);
+    assert_eq!(report["rows"][0]["usage_events"], 7);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn upgrading_legacy_timestamped_reset_overwrite_does_not_merge_distinct_usage() {
+    let root = synthetic_home("legacy-overwrite-periods");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let token = |total| {
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":total}
+        }}})
+        .to_string()
+    };
+    let timed = |total, timestamp| {
+        json!({"type":"event_msg","timestamp":timestamp,"payload":{"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":total}
+        }}})
+        .to_string()
+    };
+    let meta =
+        json!({"type":"session_meta","payload":{"id":"legacy-overwrite-periods"}}).to_string();
+    fs::write(
+        sessions.join("full.jsonl"),
+        [
+            meta.clone(),
+            timed(5, "2026-01-01T00:00:01Z"),
+            token(10),
+            token(14),
+            timed(10, "2026-01-01T00:00:02Z"),
+            token(14),
+            token(10),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    fs::write(
+        sessions.join("copy.jsonl"),
+        [meta, timed(5, "2026-01-01T00:00:01Z"), token(10), token(14)].join("\n"),
+    )
+    .unwrap();
+    let args = ["usage", "--agent", "codex", "--json"];
+    assert!(cli(&root, &args).status.success());
+
+    let conn = rusqlite::Connection::open(root.join("analysis.db")).unwrap();
+    for sequence in [1, 2] {
+        conn.execute(
+            "DELETE FROM multi_observations
+             WHERE agent='codex' AND source LIKE '%full.jsonl'
+             AND id LIKE ?1",
+            [format!(
+                "usage:cumulative:undated:legacy-overwrite-periods:{sequence}:%"
+            )],
+        )
+        .unwrap();
+    }
+    rewrite_undated_rows_as_legacy(&conn);
+    conn.execute(
+        "UPDATE multi_sources SET version='multi-10' WHERE agent='codex'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    fs::remove_file(sessions.join("full.jsonl")).unwrap();
+    let output = cli(&root, &args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 38);
+    assert_eq!(report["rows"][0]["usage_events"], 6);
     fs::remove_dir_all(root).unwrap();
 }
 
