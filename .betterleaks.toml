@@ -32,7 +32,13 @@ regex = '''[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'''
 keywords = ["@"]
 # shortcut: `@import`-style file references (`x@notes.md`) end in a file
 # extension, so those TLDs are skipped; a real address there would pass too.
+# PR #6 copied an upstream author's public trailer into a squash message.
+# Match only that historical message. Future trailers and file contents still scan.
 filter = '''
+(attributes["resource"] == "git.commit_message" &&
+ attributes["git.sha"] == "cf586cbe22ed31ab557e9c8b1c2cb8070bbadfd2" &&
+ finding.line startsWith "Co-authored-by: " &&
+ finding.line endsWith ("<" + finding.secret + ">")) ||
 matchesAny(finding.secret, [
   `(?i)@(?:[A-Za-z0-9-]+\.)*(?:example\.(?:com|org|net)|invalid|test|localhost)$`,
   `(?i)@users\.noreply\.github\.com$`,
