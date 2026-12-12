@@ -1224,6 +1224,184 @@ fn upgrading_legacy_fork_chain_tolerates_missing_parent_baseline() {
 }
 
 #[test]
+fn upgrading_legacy_short_copy_does_not_absorb_reset_usage() {
+    let root = synthetic_home("legacy-short-copy-reset");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let token = |total| {
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":total}
+        }}})
+        .to_string()
+    };
+    let meta = json!({"type":"session_meta","payload":{"id":"legacy-short-reset"}}).to_string();
+    fs::write(
+        sessions.join("original.jsonl"),
+        [meta.clone(), token(10), token(14), token(10)].join("\n"),
+    )
+    .unwrap();
+    fs::write(sessions.join("copy.jsonl"), [meta, token(10)].join("\n")).unwrap();
+    let args = ["usage", "--agent", "codex", "--json"];
+    assert!(cli(&root, &args).status.success());
+
+    let conn = rusqlite::Connection::open(root.join("analysis.db")).unwrap();
+    conn.execute(
+        "DELETE FROM multi_observations
+         WHERE agent='codex' AND id LIKE 'usage:cumulative:undated:legacy-short-reset:1:%'",
+        [],
+    )
+    .unwrap();
+    rewrite_undated_rows_as_legacy(&conn);
+    conn.execute(
+        "UPDATE multi_sources SET version='multi-10' WHERE agent='codex'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    fs::remove_file(sessions.join("original.jsonl")).unwrap();
+    let output = cli(&root, &args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 24);
+    assert_eq!(report["rows"][0]["usage_events"], 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_fork_shift_compares_usage_intervals_not_only_endpoints() {
+    let root = synthetic_home("legacy-endpoint-fork");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let write = |name: &str, meta: Value, totals: &[u64]| {
+        let mut lines = vec![json!({"type":"session_meta","payload":meta}).to_string()];
+        for total in totals {
+            lines.push(
+                json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                    "total_token_usage":{"total_tokens":total}
+                }}})
+                .to_string(),
+            );
+        }
+        fs::write(sessions.join(name), lines.join("\n")).unwrap();
+    };
+    write(
+        "grandparent.jsonl",
+        json!({"id":"legacy-endpoint-grandparent"}),
+        &[10],
+    );
+    write(
+        "parent.jsonl",
+        json!({"id":"legacy-endpoint-parent","parent_thread_id":"legacy-endpoint-grandparent"}),
+        &[10, 14],
+    );
+    write(
+        "child.jsonl",
+        json!({"id":"legacy-endpoint-child","parent_thread_id":"legacy-endpoint-parent"}),
+        &[11, 14],
+    );
+    let args = ["usage", "--agent", "codex", "--json"];
+    assert!(cli(&root, &args).status.success());
+
+    let conn = rusqlite::Connection::open(root.join("analysis.db")).unwrap();
+    conn.execute(
+        "DELETE FROM multi_observations WHERE agent='codex' AND id LIKE 'usage-baseline:cumulative:%'",
+        [],
+    )
+    .unwrap();
+    rewrite_undated_rows_as_legacy(&conn);
+    conn.execute(
+        "UPDATE multi_sources SET version='multi-10' WHERE agent='codex'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    fs::remove_file(sessions.join("parent.jsonl")).unwrap();
+    let output = cli(&root, &args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 17);
+    assert_eq!(report["rows"][0]["usage_events"], 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_missing_baseline_shift_applies_to_multiple_child_forks() {
+    let root = synthetic_home("legacy-two-child-forks");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let write = |name: &str, meta: Value, totals: &[u64]| {
+        let mut lines = vec![json!({"type":"session_meta","payload":meta}).to_string()];
+        for total in totals {
+            lines.push(
+                json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                    "total_token_usage":{"total_tokens":total}
+                }}})
+                .to_string(),
+            );
+        }
+        fs::write(sessions.join(name), lines.join("\n")).unwrap();
+    };
+    write(
+        "grandparent.jsonl",
+        json!({"id":"legacy-shared-grandparent"}),
+        &[10],
+    );
+    write(
+        "parent.jsonl",
+        json!({"id":"legacy-shared-parent","parent_thread_id":"legacy-shared-grandparent"}),
+        &[10, 14],
+    );
+    write(
+        "child-one.jsonl",
+        json!({"id":"legacy-shared-child-one","parent_thread_id":"legacy-shared-parent"}),
+        &[10, 14, 16],
+    );
+    write(
+        "child-two.jsonl",
+        json!({"id":"legacy-shared-child-two","parent_thread_id":"legacy-shared-parent"}),
+        &[10, 14, 18],
+    );
+    let args = ["usage", "--agent", "codex", "--json"];
+    assert!(cli(&root, &args).status.success());
+
+    let conn = rusqlite::Connection::open(root.join("analysis.db")).unwrap();
+    conn.execute(
+        "DELETE FROM multi_observations WHERE agent='codex' AND id LIKE 'usage-baseline:cumulative:%'",
+        [],
+    )
+    .unwrap();
+    rewrite_undated_rows_as_legacy(&conn);
+    conn.execute(
+        "UPDATE multi_sources SET version='multi-10' WHERE agent='codex'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    fs::remove_file(sessions.join("parent.jsonl")).unwrap();
+    let output = cli(&root, &args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 20);
+    assert_eq!(report["rows"][0]["usage_events"], 4);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn upgrading_legacy_reset_overwrites_keep_copy_history_deduplicated() {
     let root = synthetic_home("legacy-reset-copy");
     let sessions = root.join(".codex/sessions");

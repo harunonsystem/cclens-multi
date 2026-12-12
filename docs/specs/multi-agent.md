@@ -53,8 +53,10 @@ fork intervals keep the child's identity. Copies are aligned by per-source
 record order rather than raw line numbers. Copies retaining that
 identity still count once. Rows stored before sequence-aware identities are
 reconciled by session, evidence order and boundary, allowing gaps only when the
-correspondence is unique. A legacy fork parent whose baseline was not stored may
-be aligned by the following verified consecutive records. Missing-source history
+correspondence is unique and does not move a later record before unmatched earlier
+evidence. Matching usage records compare their token intervals as well as their
+cumulative boundary. A legacy fork parent whose baseline was not stored may be
+aligned by the following verified consecutive records. Missing-source history
 is not dropped. An older
 cumulative prefix is retained with estimated identity. Counter resets without
 a total are detected from decreasing input or output. Refresh re-extracts

@@ -1,5 +1,5 @@
 //! Shared normalized SQLite storage, including source-level atomic replacement.
-use super::{Batch, Event, analysis::Row};
+use super::{Batch, Event, Tokens, analysis::Row};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -106,13 +106,25 @@ struct CumulativeRow {
     timestamp_ms: Option<i64>,
     prefix: String,
     boundary: String,
+    tokens: Tokens,
     undated: bool,
     identity: Option<String>,
 }
 
+#[derive(Clone, PartialEq)]
+struct CumulativeEvidence {
+    prefix: String,
+    boundary: String,
+    tokens: Tokens,
+    undated: bool,
+    timestamp_ms: Option<i64>,
+}
+
 #[derive(Clone)]
 struct CumulativePoint {
+    prefix: String,
     boundary: String,
+    tokens: Tokens,
     timestamp_ms: Option<i64>,
     undated_sequence: u64,
 }
@@ -150,7 +162,7 @@ fn cumulative_parts(id: &str) -> Option<CumulativeId> {
     None
 }
 
-type CumulativeLine = Option<(String, bool, Option<i64>)>;
+type CumulativeLine = Option<CumulativeEvidence>;
 type CumulativeSequences = HashMap<String, Vec<Option<CumulativePoint>>>;
 type CumulativePositions = HashMap<(String, String, u64), usize>;
 
@@ -160,12 +172,19 @@ fn ordered_cumulative(rows: &[CumulativeRow]) -> (CumulativeSequences, Cumulativ
         let Some(line) = row.line else {
             continue;
         };
+        let evidence = CumulativeEvidence {
+            prefix: row.prefix.clone(),
+            boundary: row.boundary.clone(),
+            tokens: row.tokens.clone(),
+            undated: row.undated,
+            timestamp_ms: row.timestamp_ms,
+        };
         let entry = lines
             .entry((row.session_id.clone(), row.source.clone()))
             .or_default()
             .entry(line)
-            .or_insert_with(|| Some((row.boundary.clone(), row.undated, row.timestamp_ms)));
-        if entry.as_ref() != Some(&(row.boundary.clone(), row.undated, row.timestamp_ms)) {
+            .or_insert_with(|| Some(evidence.clone()));
+        if entry.as_ref() != Some(&evidence) {
             *entry = None;
         }
     }
@@ -210,18 +229,20 @@ fn ordered_cumulative(rows: &[CumulativeRow]) -> (CumulativeSequences, Cumulativ
                 sequence.push(None);
                 continue;
             }
-            let Some((boundary, undated, timestamp_ms)) = consensus else {
+            let Some(evidence) = consensus else {
                 continue;
             };
-            let point_sequence = if undated {
+            let point_sequence = if evidence.undated {
                 undated_sequence += 1;
                 undated_sequence
             } else {
                 0
             };
             sequence.push(Some(CumulativePoint {
-                boundary,
-                timestamp_ms,
+                prefix: evidence.prefix,
+                boundary: evidence.boundary,
+                tokens: evidence.tokens,
+                timestamp_ms: evidence.timestamp_ms,
                 undated_sequence: point_sequence,
             }));
         }
@@ -230,8 +251,20 @@ fn ordered_cumulative(rows: &[CumulativeRow]) -> (CumulativeSequences, Cumulativ
     (sequences, positions)
 }
 
-fn migration_key(row: &CumulativeRow) -> (String, Option<i64>, String) {
-    (row.boundary.clone(), row.timestamp_ms, row.prefix.clone())
+fn payload_tokens(payload: &str) -> Tokens {
+    serde_json::from_str::<Value>(payload)
+        .ok()
+        .and_then(|payload| serde_json::from_value(payload["tokens"].clone()).ok())
+        .unwrap_or_default()
+}
+
+fn migration_key(row: &CumulativeRow) -> (String, Option<i64>, String, String) {
+    (
+        row.boundary.clone(),
+        row.timestamp_ms,
+        row.prefix.clone(),
+        serde_json::to_string(&row.tokens).unwrap_or_default(),
+    )
 }
 
 fn ordered_legacy_matches(
@@ -239,7 +272,8 @@ fn ordered_legacy_matches(
     donors: &[usize],
     rows: &[CumulativeRow],
 ) -> Vec<(usize, usize)> {
-    let mut positions_by_key: HashMap<(String, Option<i64>, String), Vec<usize>> = HashMap::new();
+    let mut positions_by_key: HashMap<(String, Option<i64>, String, String), Vec<usize>> =
+        HashMap::new();
     for (position, row_index) in donors.iter().enumerate() {
         positions_by_key
             .entry(migration_key(&rows[*row_index]))
@@ -249,9 +283,13 @@ fn ordered_legacy_matches(
 
     let mut cursor = donors.len();
     let mut matches = Vec::new();
+    let mut matched = false;
     for legacy_index in legacy.iter().rev() {
         let legacy_row = &rows[*legacy_index];
         let Some(positions) = positions_by_key.get(&migration_key(legacy_row)) else {
+            if matched {
+                return Vec::new();
+            }
             continue;
         };
         let exact = positions
@@ -263,10 +301,14 @@ fn ordered_legacy_matches(
         } else {
             let count = positions.partition_point(|position| *position < cursor);
             if count == 0 {
+                if matched {
+                    return Vec::new();
+                }
                 continue;
             };
             positions[count - 1]
         };
+        matched = true;
         cursor = donor_position;
         matches.push((*legacy_index, donors[donor_position]));
     }
@@ -332,6 +374,7 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
         .filter_map(|(source, id, session_id, payload, timestamp_ms, line)| {
+            let tokens = payload_tokens(&payload);
             cumulative_parts(&id).map(|parts| CumulativeRow {
                 source,
                 id,
@@ -341,6 +384,7 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
                 timestamp_ms,
                 prefix: parts.prefix,
                 boundary: parts.boundary,
+                tokens,
                 undated: parts.undated,
                 identity: parts.identity,
             })
@@ -351,6 +395,18 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
         return Ok(());
     }
     let (sequences, positions) = ordered_cumulative(&rows);
+    let parent_by_child: HashMap<_, _> = relations.iter().cloned().collect();
+    let legacy_missing_baselines: HashSet<String> = parent_by_child
+        .keys()
+        .filter(|session| {
+            rows.iter().any(|row| {
+                row.session_id == **session && row.id.starts_with("usage:cumulative:None:")
+            }) && !rows.iter().any(|row| {
+                row.session_id == **session && row.prefix == "usage-baseline:cumulative:"
+            })
+        })
+        .map(|session| session.to_string())
+        .collect();
     let mut legacy_groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
     let mut donor_groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (index, row) in rows.iter().enumerate() {
@@ -422,7 +478,6 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
             .or_default()
             .push(index);
     }
-    let parent_by_child: HashMap<_, _> = relations.iter().cloned().collect();
     let mut relations: Vec<_> = relations.into_iter().collect();
     relations.sort_by_key(|(child, _)| {
         let mut depth = 0;
@@ -444,13 +499,7 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
         else {
             continue;
         };
-        let parent_missing_legacy_baseline = parent_by_child.contains_key(&parent)
-            && rows.iter().any(|row| {
-                row.session_id == parent && row.id.starts_with("usage:cumulative:None:")
-            })
-            && !rows
-                .iter()
-                .any(|row| row.session_id == parent && row.prefix == "usage-baseline:cumulative:");
+        let parent_missing_legacy_baseline = legacy_missing_baselines.contains(&parent);
         let child_has_baseline = rows
             .iter()
             .any(|row| row.session_id == child && row.prefix == "usage-baseline:cumulative:");
@@ -472,6 +521,12 @@ pub fn reconcile_codex_cumulative_identities(conn: &Connection) -> Result<()> {
             };
             if child_point.boundary != parent_point.boundary
                 || child_point.timestamp_ms != parent_point.timestamp_ms
+            {
+                break;
+            }
+            if child_point.prefix == "usage:cumulative:"
+                && parent_point.prefix == "usage:cumulative:"
+                && child_point.tokens != parent_point.tokens
             {
                 break;
             }
