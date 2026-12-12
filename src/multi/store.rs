@@ -3,8 +3,9 @@ use super::{Batch, Event, analysis::Row};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 
-pub const VERSION: &str = "multi-11";
+pub const VERSION: &str = "multi-12";
 
 pub fn initialize(conn: &Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -83,6 +84,7 @@ pub fn replace(
             ])?;
         }
     }
+    reconcile_legacy_codex_cumulative(&tx, agent, batch)?;
     source(
         &tx,
         agent,
@@ -93,6 +95,224 @@ pub fn replace(
         batch.unknown_records,
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+struct CumulativeRow {
+    source: String,
+    id: String,
+    identity: String,
+    payload: String,
+    sequence: u64,
+    boundary: String,
+}
+
+fn undated_cumulative_parts(id: &str) -> Option<(String, u64, String)> {
+    let rest = id.strip_prefix("usage:cumulative:undated:")?;
+    let (identity, rest) = rest.split_once(':')?;
+    let (sequence, boundary) = rest.split_once(':')?;
+    Some((
+        identity.to_owned(),
+        sequence.parse().ok()?,
+        boundary.to_owned(),
+    ))
+}
+
+fn merge_boundary(
+    boundaries: &mut HashMap<(String, u64), Option<String>>,
+    session: &str,
+    sequence: u64,
+    boundary: &str,
+) {
+    match boundaries.entry((session.to_owned(), sequence)) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(Some(boundary.to_owned()));
+        }
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            if entry.get().as_deref() != Some(boundary) {
+                entry.insert(None);
+            }
+        }
+    }
+}
+
+pub fn reconcile_codex_fork_copies(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id,parent_id FROM multi_sessions
+         WHERE agent='codex' AND parent_id IS NOT NULL",
+    )?;
+    let relations: HashSet<(String, String)> = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    if relations.is_empty() {
+        return Ok(());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT source,id,payload FROM multi_observations
+         WHERE agent='codex' AND id LIKE 'usage:cumulative:undated:%'",
+    )?;
+    let rows: Vec<_> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(source, id, payload)| {
+            undated_cumulative_parts(&id).map(|(identity, sequence, boundary)| CumulativeRow {
+                source,
+                id,
+                identity,
+                payload,
+                sequence,
+                boundary,
+            })
+        })
+        .collect();
+    drop(stmt);
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let mut boundaries = HashMap::new();
+    for row in &rows {
+        merge_boundary(&mut boundaries, &row.identity, row.sequence, &row.boundary);
+    }
+
+    for (child, parent) in relations {
+        let child_rows: Vec<_> = rows.iter().filter(|row| row.identity == child).collect();
+        if child_rows.is_empty() {
+            continue;
+        }
+        let mut child_boundaries = HashMap::new();
+        for row in &child_rows {
+            merge_boundary(
+                &mut child_boundaries,
+                &row.identity,
+                row.sequence,
+                &row.boundary,
+            );
+        }
+        let first = child_rows.iter().map(|row| row.sequence).min().unwrap_or(1);
+        // A fork's first cumulative value is only a baseline,
+        // so sequence 2 can be its first stored copy.
+        if first > 2 {
+            continue;
+        }
+        let mut copied = HashSet::new();
+        let mut sequence = first;
+        while let Some(Some(child_boundary)) = child_boundaries.get(&(child.clone(), sequence)) {
+            let Some(Some(parent_boundary)) = boundaries.get(&(parent.clone(), sequence)) else {
+                break;
+            };
+            if child_boundary != parent_boundary {
+                break;
+            }
+            copied.insert(sequence);
+            sequence += 1;
+        }
+        if copied.is_empty() {
+            continue;
+        }
+        for row in child_rows {
+            if !copied.contains(&row.sequence) {
+                continue;
+            }
+            let target = format!(
+                "usage:cumulative:undated:{parent}:{}:{}",
+                row.sequence, row.boundary
+            );
+            if row.id == target {
+                continue;
+            }
+            let mut payload: Value = serde_json::from_str(&row.payload)?;
+            payload["id"] = Value::String(target.clone());
+            conn.execute(
+                "UPDATE multi_observations SET id=?1,payload=?2
+                 WHERE agent='codex' AND source=?3 AND id=?4",
+                params![target, payload.to_string(), row.source, row.id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_legacy_codex_cumulative(conn: &Connection, agent: &str, batch: &Batch) -> Result<()> {
+    if agent != "codex"
+        || !batch
+            .events
+            .iter()
+            .any(|event| event.id.starts_with("usage:cumulative:undated:"))
+    {
+        return Ok(());
+    }
+    let legacy = "usage:cumulative:None:";
+    let mut stmt = conn.prepare(
+        "SELECT e.source,e.id,e.session_id,e.payload,s.parent_id,
+                json_extract(e.payload,'$.evidence.line')
+         FROM multi_observations e
+         LEFT JOIN multi_sessions s ON s.agent=e.agent AND s.source=e.source AND s.id=e.session_id
+         WHERE e.agent='codex' AND e.id LIKE 'usage:cumulative:None:%'",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<u64>>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    for event in batch
+        .events
+        .iter()
+        .filter(|event| event.id.starts_with("usage:cumulative:undated:"))
+    {
+        let event_parent = batch
+            .sessions
+            .iter()
+            .find(|session| session.id == event.session_id)
+            .and_then(|session| session.parent_id.as_deref());
+        for (source, id, session, payload, session_parent, line) in &rows {
+            let Some(boundary) = id.strip_prefix(legacy) else {
+                continue;
+            };
+            let same_thread = event.session_id == *session
+                || event_parent == Some(session.as_str())
+                || session_parent.as_deref() == Some(event.session_id.as_str());
+            if !same_thread
+                || !event.id.ends_with(boundary)
+                || !event
+                    .evidence
+                    .line
+                    .is_some_and(|event_line| Some(event_line as u64) == *line)
+            {
+                continue;
+            }
+            let mut payload: Value = serde_json::from_str(payload)?;
+            payload["id"] = Value::String(event.id.clone());
+            conn.execute(
+                "UPDATE multi_observations SET id=?1,payload=?2
+                 WHERE agent='codex' AND source=?3 AND id=?4",
+                params![event.id, payload.to_string(), source, id],
+            )?;
+        }
+    }
     Ok(())
 }
 

@@ -44,9 +44,13 @@ Codex response usage takes precedence from the earliest usable response
 timestamp in the rollout's own thread. Child responses and records without a
 response ID or usable counters do not suppress the parent's cumulative usage.
 When timestamps are missing, file order determines the boundary. Undated
-cumulative records use the session ID and snapshot sequence to distinguish
-unrelated sessions and repeated values after a reset. Copies retaining that
-identity still count once. An older
+cumulative records use the session ID and cumulative snapshot sequence to
+distinguish unrelated sessions and repeated values after a reset. A consecutive
+fork prefix verified against the parent's identical snapshots uses the parent's
+identity; new fork intervals keep the child's identity. Copies retaining that
+identity still count once. Rows stored before sequence-aware identities are
+reconciled by session, boundary and evidence line without dropping missing-source
+history. An older
 cumulative prefix is retained with estimated identity. Counter resets without
 a total are detected from decreasing input or output. Refresh re-extracts
 existing sources. Frozen reports keep previously stored facts. OpenCode forks remap IDs

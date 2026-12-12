@@ -17,7 +17,9 @@ pub fn parse(text: &str, path: &str) -> Batch {
     batch.sessions.push(Session {
         id: id.clone(),
         project: meta.and_then(|v| common::string(&v["cwd"])),
-        parent_id: meta.and_then(|v| common::string(&v["parent_thread_id"])),
+        parent_id: meta
+            .and_then(|v| common::string(&v["forked_from_id"]))
+            .or_else(|| meta.and_then(|v| common::string(&v["parent_thread_id"]))),
         started_ms: meta.and_then(|v| common::timestamp(&v["timestamp"])),
     });
     // Child threads and unusable responses cannot replace the rollout's own counters.
@@ -63,7 +65,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
     let mut models = HashMap::new();
     let mut seen = HashSet::new();
     let mut cumulative: Option<Tokens> = None;
-    let mut undated_snapshots = 0usize;
+    let mut cumulative_snapshots = 0usize;
     let mut calls = HashMap::new();
     for (line, v) in rows {
         let p = &v["payload"];
@@ -135,6 +137,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
                 if cumulative.as_ref() == Some(&current) {
                     continue;
                 }
+                cumulative_snapshots += 1;
                 let delta = if let Some(prev) = &cumulative {
                     if current.total.zip(prev.total).map_or_else(
                         || {
@@ -178,8 +181,7 @@ pub fn parse(text: &str, path: &str) -> Batch {
                 let key = if ts.is_some() {
                     format!("cumulative:{ts:?}:{boundary}")
                 } else {
-                    undated_snapshots += 1;
-                    format!("cumulative:undated:{id}:{undated_snapshots}:{boundary}")
+                    format!("cumulative:undated:{id}:{cumulative_snapshots}:{boundary}")
                 };
                 cumulative = Some(current);
                 let mut e = common::event(key, &id, "usage", ts, path, line);

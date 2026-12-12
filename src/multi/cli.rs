@@ -712,6 +712,9 @@ fn analyze(store: &Store, roots: &Roots, selected: Option<Agent>) -> Result<Valu
         if populated_directory {
             db::clear_directory_gap(conn, agent, &root_text)?;
         }
+        if agent == "codex" {
+            db::reconcile_codex_fork_copies(conn)?;
+        }
         let projects=conn.prepare("SELECT DISTINCT project FROM multi_sessions WHERE agent=?1 AND project IS NOT NULL")?
             .query_map([agent],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let catalog = adapter::config_multi::read(agent, &roots.home, &projects)?;

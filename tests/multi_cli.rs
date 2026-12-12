@@ -886,6 +886,161 @@ fn undated_snapshots_distinguish_sessions_and_resets_but_not_copies() {
 }
 
 #[test]
+fn upgrading_legacy_undated_copies_keeps_missing_source_history_deduplicated() {
+    let root = synthetic_home("legacy-undated-copy");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":"same"}}).to_string(),
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":10}
+        }}})
+        .to_string(),
+    ]
+    .join("\n");
+    fs::write(sessions.join("original.jsonl"), &lines).unwrap();
+    fs::write(sessions.join("copy.jsonl"), &lines).unwrap();
+    let args = ["usage", "--agent", "codex", "--json"];
+    assert!(cli(&root, &args).status.success());
+
+    let conn = rusqlite::Connection::open(root.join("analysis.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT source,id,payload FROM multi_observations WHERE agent='codex'")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    drop(stmt);
+    for (source, id, payload) in rows {
+        let legacy = id.replacen(
+            "usage:cumulative:undated:same:1:",
+            "usage:cumulative:None:",
+            1,
+        );
+        assert_ne!(legacy, id);
+        let mut payload: Value = serde_json::from_str(&payload).unwrap();
+        payload["id"] = json!(legacy.clone());
+        conn.execute(
+            "UPDATE multi_observations SET id=?1,payload=?2 WHERE agent='codex' AND source=?3",
+            rusqlite::params![legacy, payload.to_string(), source],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "UPDATE multi_sources SET version='multi-10' WHERE agent='codex'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    fs::remove_file(sessions.join("original.jsonl")).unwrap();
+    let output = cli(&root, &args);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 10);
+    assert_eq!(report["rows"][0]["usage_events"], 1);
+    let sources: Value =
+        serde_json::from_slice(&cli(&root, &["sources", "--frozen", "--json"]).stdout).unwrap();
+    assert!(
+        sources["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|source| source["status"] == "unavailable")
+    );
+    let conn = rusqlite::Connection::open(root.join("analysis.db")).unwrap();
+    let retained: u64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM multi_observations WHERE agent='codex' AND source=?1",
+            [sessions.join("original.jsonl").display().to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 1);
+    drop(conn);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn undated_fork_prefixes_share_parent_identity_without_merging_unrelated_sessions() {
+    let root = synthetic_home("undated-fork");
+    let sessions = root.join(".codex/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    let write = |name: &str, meta: Value, totals: &[u64]| {
+        let mut lines = vec![meta.to_string()];
+        for total in totals {
+            lines.push(
+                json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                    "total_token_usage":{"total_tokens":total}
+                }}})
+                .to_string(),
+            );
+        }
+        fs::write(sessions.join(name), lines.join("\n")).unwrap();
+    };
+    write(
+        "parent.jsonl",
+        json!({"type":"session_meta","payload":{"id":"parent"}}),
+        &[10, 14],
+    );
+    write(
+        "fork.jsonl",
+        json!({"type":"session_meta","payload":{"id":"child","parent_thread_id":"parent"}}),
+        &[10, 14, 16],
+    );
+    write(
+        "unrelated.jsonl",
+        json!({"type":"session_meta","payload":{"id":"unrelated"}}),
+        &[10, 14],
+    );
+    let output = cli(&root, &["usage", "--agent", "codex", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["rows"][0]["total_tokens"], 30);
+    assert_eq!(report["rows"][0]["usage_events"], 5);
+    let conn = rusqlite::Connection::open(root.join("analysis.db")).unwrap();
+    let ids: Vec<String> = conn
+        .prepare("SELECT id FROM multi_observations WHERE agent='codex'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        ids.iter()
+            .filter(|id| id.starts_with("usage:cumulative:undated:parent:2:"))
+            .count(),
+        2
+    );
+    assert!(
+        ids.iter()
+            .any(|id| id.starts_with("usage:cumulative:undated:child:3:"))
+    );
+    assert!(
+        ids.iter()
+            .any(|id| id.starts_with("usage:cumulative:undated:unrelated:1:"))
+    );
+    drop(conn);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn preview_reuses_persisted_roots_without_writes() {
     let root = synthetic_home("preview");
     let input = root.join("custom");
