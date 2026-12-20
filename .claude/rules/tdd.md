@@ -19,8 +19,10 @@ test that currently fails for the reason you are about to fix.
    generality.
 3. **Refactor** — clean up with the test green. Re-run after each step.
 
-`cargo test` MUST be green before a change is considered done. `cargo fmt` and
-`cargo clippy` must also pass.
+`just test` (or `cargo test`) MUST be green before a change is considered done.
+`just check` (rustfmt + clippy with warnings denied) must also pass. Run both
+inside the Nix dev shell (`nix develop -c just …`) so the pinned toolchain is
+used.
 
 ## Keep the analysis core pure
 

@@ -1,6 +1,6 @@
 ---
 name: query
-description: Answer ad-hoc questions about the user's Claude Code usage with read-only SQL over the cclens store (cclens sql) — which files keep failing to edit, which tool errors most, usage per month, any slice the fixed views don't cover. Use when the user asks a specific question about their Claude Code sessions, tool errors, or skill usage.
+description: Answer ad-hoc questions about the user's Claude Code (or other agent) usage with read-only SQL over the cclens store (cclens sql) — which files keep failing to edit, which tool errors most, usage per month, any slice the fixed views don't cover. Use when the user asks a specific question about their Claude Code sessions, another agent's rows in the multi_* tables, tool errors, or skill usage.
 ---
 
 # cclens query — ad-hoc SQL over the usage store
@@ -12,17 +12,24 @@ question by querying the store — never by re-parsing the raw
 
 ## 1. Resolve the binary
 
-- **Binary**: use `cclens` if `command -v cclens` finds it. Otherwise run every
-  command below through Nix instead: `nix run github:lambdalisue/cclens -- <subcommand …>`.
-  If neither `cclens` nor `nix` is available, stop and tell the user how to
-  install it (`nix profile install github:lambdalisue/cclens`, or
+- **Binary**: prefer `cclens` if `command -v cclens` finds it. Otherwise use
+  `cclens-multi claude` if `command -v cclens-multi` finds it (this fork exposes
+  the same commands there). Otherwise run through Nix:
+  `nix run github:lambdalisue/cclens -- <subcommand …>`. If none is available,
+  stop and tell the user how to install it
+  (`nix profile install github:lambdalisue/cclens`, or
   `cargo install --git https://github.com/lambdalisue/cclens`).
+- Run every command below through the resolved prefix: `cclens sql …`,
+  `cclens-multi claude sql …`, or
+  `nix run github:lambdalisue/cclens -- sql …`.
 
-Omit `--db` everywhere: the store defaults to a per-user path
-(`${XDG_STATE_HOME:-~/.local/state}/cclens/cclens.db`), so nothing is dropped
-into the current project. `cclens sql` errors on an absent store — run
-`cclens analyze` first in that case (also run it when the user wants current
-data; it is incremental and fast).
+Omit `--db` everywhere: `cclens` defaults to
+`${XDG_STATE_HOME:-~/.local/state}/cclens/cclens.db`, and `cclens-multi claude`
+automatically points at the shared
+`${XDG_STATE_HOME:-~/.local/state}/cclens-multi/analysis.db`, so nothing is
+dropped into the current project. `sql` errors on an absent store — run
+`analyze` first in that case (also run it when the user wants current data; it
+is incremental and fast).
 
 ## 2. Query
 
@@ -55,6 +62,13 @@ sample the data before relying on an encoding:
   timestamps); `surfaces` is the config catalog, where `startup_tokens` is what a
   surface costs every session and `static_tokens` its whole definition (a skill's
   body, paid only when invoked).
+
+Other agents' rows live in the same store under `multi_*`: `multi_events` (a
+view with `agent`, `project`, `kind`, `model`, `payload` JSON, …),
+`multi_sessions`, `multi_observations`, `multi_inventory`, `multi_sources`.
+Filter with `agent='codex'`, `'pi'`, `'opencode'`, `'devin'`, … . `payload` is
+JSON text; NULL means unknown, not zero. `cclens-multi get <id> --agent <agent>`
+returns one event with its source pointer.
 
 ## 3. Present
 
