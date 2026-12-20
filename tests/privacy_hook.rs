@@ -105,23 +105,41 @@ fn shell_path(path: &Path) -> String {
     value.into_owned()
 }
 
+fn shell_interpreter() -> String {
+    for directory in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
+        let candidate = directory.join("bash");
+        if let Ok(metadata) = fs::metadata(&candidate)
+            && metadata.permissions().mode() & 0o111 != 0
+        {
+            let path = candidate.to_string_lossy().into_owned();
+            assert!(!path.contains(char::is_whitespace), "{path}");
+            return path;
+        }
+    }
+    panic!("bash is required for the privacy hook fixture")
+}
+
 fn write_fake_mise(path: &Path, scanner: Option<&Path>) {
+    let shell = shell_interpreter();
     let body = if let Some(scanner) = scanner {
         format!(
-            "#!/usr/bin/env bash\nif [[ $1 == '-C' && $3 == 'which' && $4 == 'betterleaks' ]]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nprintf 'unexpected mise invocation\\n' >&2\nexit 42\n",
+            "#!{shell}\nif [ \"$1\" = '-C' ] && [ \"$3\" = 'which' ] && [ \"$4\" = 'betterleaks' ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nprintf 'unexpected mise invocation\\n' >&2\nexit 42\n",
             shell_path(scanner)
         )
     } else {
-        "#!/usr/bin/env bash\nprintf 'called\\n' >> mise-called\nprintf 'betterleaks is not installed for this project\\n' >&2\nexit 42\n".to_string()
+        format!(
+            "#!{shell}\nprintf 'called\\n' >> mise-called\nprintf 'betterleaks is not installed for this project\\n' >&2\nexit 42\n"
+        )
     };
     write_executable(path, &body);
 }
 
 fn write_scanner(path: &Path, log: &Path, exit_code: i32) {
+    let shell = shell_interpreter();
     write_executable(
         path,
         &format!(
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" > '{}'\nexit {exit_code}\n",
+            "#!{shell}\nprintf '%s\\n' \"$*\" > '{}'\nexit {exit_code}\n",
             shell_path(log)
         ),
     );
