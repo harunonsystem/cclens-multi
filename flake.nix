@@ -37,7 +37,16 @@
         craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
 
         commonArgs = {
-          src = craneLib.cleanCargoSource ./.;
+          # cleanCargoSource keeps every directory but only Cargo-relevant files.
+          # The pre-push hook integration tests copy these two shell scripts into
+          # synthetic repositories, so keep them visible to the package check run.
+          src = pkgs.lib.cleanSourceWith {
+            src = pkgs.lib.cleanSource ./.;
+            filter = path: type:
+              craneLib.filterCargoSources path type
+              || pkgs.lib.hasSuffix ".lefthook/pre-push/privacy.sh" (toString path)
+              || pkgs.lib.hasSuffix "scripts/check-identity.sh" (toString path);
+          };
           strictDeps = true;
           # rusqlite is built with the `bundled` feature, so SQLite compiles from
           # C against the stdenv C toolchain — no system sqlite/pkg-config needed.
