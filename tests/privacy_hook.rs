@@ -112,7 +112,7 @@ fn write_fake_mise(path: &Path, scanner: Option<&Path>) {
             shell_path(scanner)
         )
     } else {
-        "#!/usr/bin/env bash\nprintf 'betterleaks is not installed for this project\\n' >&2\nexit 42\n".to_string()
+        "#!/usr/bin/env bash\nprintf 'called\\n' >> mise-called\nprintf 'betterleaks is not installed for this project\\n' >&2\nexit 42\n".to_string()
     };
     write_executable(path, &body);
 }
@@ -127,7 +127,7 @@ fn write_scanner(path: &Path, log: &Path, exit_code: i32) {
     );
 }
 
-fn run_hook(root: &Path, path_value: &str, head: &str) -> Output {
+fn run_hook_input(root: &Path, path_value: &str, input: &str) -> Output {
     let mut child = Command::new("bash")
         .arg(root.join(".lefthook/pre-push/privacy.sh"))
         .current_dir(root)
@@ -141,14 +141,19 @@ fn run_hook(root: &Path, path_value: &str, head: &str) -> Output {
         .stdin
         .as_mut()
         .unwrap()
-        .write_all(
-            format!(
-                "refs/heads/fixture {head} refs/heads/fixture 0000000000000000000000000000000000000000\n"
-            )
-            .as_bytes(),
-        )
+        .write_all(input.as_bytes())
         .unwrap();
     child.wait_with_output().unwrap()
+}
+
+fn run_hook(root: &Path, path_value: &str, head: &str) -> Output {
+    run_hook_input(
+        root,
+        path_value,
+        &format!(
+            "refs/heads/fixture {head} refs/heads/fixture 0000000000000000000000000000000000000000\n"
+        ),
+    )
 }
 
 fn fixture_with_path_resolution() -> (PathBuf, String, PathBuf, PathBuf, PathBuf) {
@@ -232,6 +237,34 @@ fn pre_push_fails_closed_when_mise_cannot_resolve_the_declared_scanner() {
         "stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn pre_push_branch_deletion_does_not_resolve_the_scanner() {
+    let (root, head, fakebin, correctbin, wrong_log) = fixture_with_path_resolution();
+    write_scanner(
+        &correctbin.join("betterleaks"),
+        &root.join("correct-scan.log"),
+        0,
+    );
+    write_scanner(&fakebin.join("betterleaks"), &wrong_log, 0);
+    write_fake_mise(&fakebin.join("mise"), None);
+    let zero = "0000000000000000000000000000000000000000";
+    let input = format!("refs/heads/deleted {zero} refs/heads/deleted {head}\n");
+
+    let output = run_hook_input(&root, &fixture_path(&fakebin), &input);
+
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !root.join("mise-called").exists(),
+        "scanner resolution ran for a deletion-only push"
+    );
+    assert!(!wrong_log.exists());
 }
 
 #[test]
