@@ -42,7 +42,7 @@ while read -r _ local _ remote; do
   else
     range+=("$remote..$local")
   fi
-  scripts/check-identity.sh "${range[@]}"
+  bash scripts/check-identity.sh "${range[@]}"
   "$betterleaks_bin" git --log-opts="${range[*]}" --include=commit-messages \
     --config .betterleaks.toml --redact --no-banner
 done
