@@ -9,12 +9,20 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Every job only reads the repository. The reusable build workflow declares the
+# same, and Cachix uses its own token rather than the GitHub token.
+permissions:
+  contents: read
+
 jobs:
   check:
     name: lint + format (rustfmt, clippy)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
@@ -31,8 +39,11 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
@@ -51,10 +62,12 @@ jobs:
   privacy:
     name: privacy (betterleaks + commit identity)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Install betterleaks
         env:
           VERSION: 2.0.0-rc.2

@@ -7,27 +7,35 @@ paths:
 
 # Session Data Privacy — Synthetic Fixtures Only
 
-Real Claude Code transcripts under `~/.claude/projects/` contain personal and
-proprietary data: prompts, file contents, paths, project names, tool output.
-Real Claude Code config is just as sensitive — `settings.json` can hold API
-tokens and secrets, and `CLAUDE.md` / rules can carry private project context.
-None of it — transcript or config — may enter the repository.
+Real agent logs contain personal and proprietary data: prompts, file contents,
+paths, project names, model names, tool output. That includes Claude Code
+transcripts under `~/.claude/projects/`, Codex / pi / OMP JSONL, OpenCode's
+SQLite store, Devin ATIF files, and Gemini CLI / Antigravity JSON. Real agent
+config is just as sensitive — `settings.json` can hold API tokens and secrets,
+and `CLAUDE.md` / rules can carry private project context. None of it — log or
+config, from any agent — may enter the repository.
 
 ## Hard rules
 
 - **Test fixtures are synthetic.** Author them by hand to exercise a specific
-  rule. Never paste a real transcript — not even "lightly edited." If you need
-  a realistic shape, construct a minimal record with invented ids, neutral
-  paths (`/tmp/example`), and placeholder text.
-- **Never commit harvested data or generated output.** Real `*.jsonl`
-  transcripts, copied real config (`settings.json`, `CLAUDE.md`, skills, rules),
-  the generated SQLite database, and any scratch export stay out of git.
-  `.gitignore` enforces this, but do not defeat it with `git add -f`.
+  rule. Never paste a real log or config snippet — not even "lightly edited."
+  If you need a realistic shape, construct a minimal record with invented ids,
+  neutral paths (`/tmp/example`), and placeholder text.
+- **Never commit harvested data or generated output.** Real `*.jsonl` logs,
+  ATIF / Gemini JSON exports, copied real config (`settings.json`,
+  `CLAUDE.md`, skills, rules), the generated SQLite database (and its WAL), and
+  any scratch export stay out of git. `.gitignore` covers the common shapes,
+  but it is not the only guard — do not defeat it with `git add -f`.
 - **No real ids or paths in code or tests.** Session ids, agent ids, prompt
-  ids, cwd slugs, and project names in fixtures must be fabricated.
-- **Exploration happens against the live directory, read-only.** When verifying
-  behavior against real data, read from `~/.claude/projects/` directly at
-  runtime; never copy those files into the tree.
+  ids, cwd slugs, project names, and model names in fixtures must be
+  fabricated.
+- **Exploration happens against the live directories, read-only.** When
+  verifying behavior against real data, read from `~/.claude/projects/`,
+  `~/.codex/sessions/`, the OpenCode database, `~/.pi/`, or the other agent
+  roots directly at runtime; never copy those files into the tree.
+- **The shared analysis database is private too.** It records real project
+  paths, model names, and error excerpts; never commit it or paste its rows into
+  issues, docs, or test fixtures.
 
 ## Enforcement — the repository is public
 

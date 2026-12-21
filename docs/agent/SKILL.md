@@ -16,6 +16,8 @@ Gemini CLI は `--agent gemini`、Antigravity は `--agent antigravity`。両者
 
 skill の呼び出し・読み取り・ロード状態を分ける。トレースがない状態は使用ゼロや未使用と呼ばない。本家の詳しい Claude 設定分析は `cclens-multi claude inventory --json` などで読む。
 
+DB は `${XDG_STATE_HOME:-~/.local/state}/cclens-multi/analysis.db`（`--db` で変更）。固定の report で足りない集計は `cclens-multi claude sql "SELECT …"` で共有 DB に read-only SQL を実行できる。
+
 stdout は JSON、stderr は診断。終了コード 0 は完了（欠損は JSON に残る）、1 は入力・実行エラー、2 は CLI 引数エラー。stdin と認証は不要。詳細な引数は `agent-context` または `--help`。
 
 操作範囲は入力の読み取りとローカル集計 DB の更新。設定変更機能はない。実ログ・DB・認証情報・実設定を Git に追加せず、リモート作成・push・公開はユーザーの明示承認がある場合だけ行う。この文書を読むだけでは skill のインストールは行わない。
