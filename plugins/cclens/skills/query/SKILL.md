@@ -26,10 +26,29 @@ If `cclens-multi` is unavailable, stop and ask the user to install it.
 2. If the query also uses Claude tables or views (`sessions`, `events`,
    `tool_errors`), check the Claude input directory recorded by the multi analysis:
    `cclens-multi claude sql "SELECT json_extract(value, '$.claude') FROM meta WHERE key = 'multi_roots'"`.
-   If Claude data is missing, came from a different directory, or needs a refresh,
-   run `cclens-multi claude analyze` against the same shared store. For a non-default
-   directory (e.g. one set with `--claude <dir>`), use
-   `cclens-multi claude analyze --projects <dir>` with that same directory instead.
+   If Claude data is missing or needs a refresh, run `cclens-multi claude analyze`
+   against the same shared store — but the two input flags are not interchangeable:
+
+   - `--claude` (multi analyze) walks its directory recursively, so a single
+     project directory works there. `--projects` (claude analyze) reads only the
+     `<slug>/*.jsonl` layout one level down; JSONL files directly under it are
+     skipped. Passing the same path to both is correct only when the recorded
+     input is a projects-style root (the default `~/.claude/projects`). When it
+     is a single project directory, pass its parent to `--projects` instead —
+     sibling projects get ingested along with it, so scope the SQL to the target
+     project as below. When the input has no such layout at all (a flat directory
+     of transcripts), the Claude tables cannot ingest it: tell the user the mixed
+     query is impossible rather than answering without those sessions.
+   - Re-ingesting never deletes rows from earlier inputs: `analyze` replaces only
+     the files it processes, and `projects_dir` in `meta` records just the last
+     input. Compare it with the `multi_roots` input
+     (`SELECT value FROM meta WHERE key = 'projects_dir'`); when they differ, or
+     the store may ever have mixed inputs, do not trust whole-table counts. Scope
+     every query to the target input by each row's origin —
+     `WHERE source_path LIKE '<dir>/%'` on `sessions`/`events`, or
+     `WHERE project = '<slug>'` on the views that join it — or analyze into a
+     scratch store with `--db <path>` and query that instead.
+
    The two commands populate separate tables.
 3. Run all SQL, including schema checks, with `cclens-multi claude sql`,
    e.g. `cclens-multi claude sql "SELECT agent, COUNT(*) FROM multi_events GROUP BY agent"`.
