@@ -21,10 +21,13 @@ even if both CLIs are installed. Neither `cclens` nor
 `nix run github:lambdalisue/cclens` targets this store by default.
 If `cclens-multi` is unavailable, stop and ask the user to install it.
 
-1. If the store or `multi_*` tables are missing, or the user wants current
-   data, run `cclens-multi analyze` first. `cclens-multi claude analyze`
-   does not populate `multi_*`.
-2. Run all SQL, including schema checks, with `cclens-multi claude sql`,
+1. Run `cclens-multi analyze` if the store or `multi_*` tables are missing
+   or the user wants current data. For `multi_*` alone, skip to step 3.
+2. If the query also uses Claude tables or views (`sessions`, `events`,
+   `tool_errors`), run `cclens-multi claude analyze` against the same shared
+   store if Claude data has not been imported or the user wants current data.
+   The two commands populate separate tables.
+3. Run all SQL, including schema checks, with `cclens-multi claude sql`,
    e.g. `cclens-multi claude sql "SELECT agent, COUNT(*) FROM multi_events GROUP BY agent"`.
 
 ### Claude tables only
