@@ -24,8 +24,12 @@ If `cclens-multi` is unavailable, stop and ask the user to install it.
 1. Run `cclens-multi analyze` if the store or `multi_*` tables are missing
    or the user wants current data. For `multi_*` alone, skip to step 3.
 2. If the query also uses Claude tables or views (`sessions`, `events`,
-   `tool_errors`), run `cclens-multi claude analyze` against the same shared
-   store if Claude data has not been imported or the user wants current data.
+   `tool_errors`), check the Claude input directory recorded by the multi analysis:
+   `cclens-multi claude sql "SELECT json_extract(value, '$.claude') FROM meta WHERE key = 'multi_roots'"`.
+   If Claude data is missing, came from a different directory, or needs a refresh,
+   run `cclens-multi claude analyze` against the same shared store. For a non-default
+   directory (e.g. one set with `--claude <dir>`), use
+   `cclens-multi claude analyze --projects <dir>` with that same directory instead.
    The two commands populate separate tables.
 3. Run all SQL, including schema checks, with `cclens-multi claude sql`,
    e.g. `cclens-multi claude sql "SELECT agent, COUNT(*) FROM multi_events GROUP BY agent"`.
